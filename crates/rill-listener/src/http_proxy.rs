@@ -8,7 +8,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -26,7 +25,7 @@ pub async fn handle_http(
     if let Err(e) = handle_http_inner(
         tunnel,
         &mut stream,
-        src_addr,
+        &src_addr,
         sniffer,
         auth,
         in_name,
@@ -41,7 +40,7 @@ pub async fn handle_http(
 async fn handle_http_inner(
     tunnel: &Tunnel,
     stream: &mut TcpStream,
-    src_addr: SocketAddr,
+    src_addr: &SocketAddr,
     sniffer: Option<&SnifferRuntime>,
     auth: Option<&AuthConfig>,
     in_name: &str,
@@ -296,18 +295,12 @@ async fn handle_http_inner(
                 match dial {
                     Ok(mut remote) => {
                         _guard.mark_established();
-                        // Rewrite the request line: remove the absolute URI scheme+host,
-                        // keep the path. Rebuild headers without Proxy-* headers while
-                        // preserving all other field bytes exactly.
-                        let path = extract_path_from_url(url);
-                        let rewritten = rewrite_plain_request(&request, path);
-
-                        // Force a one-request upstream exchange. The bounded client
-                        // wrapper forwards exactly this request body, holds any
-                        // pipelined request back, and marks the final response close.
-                        remote.write_all(&rewritten).await?;
-                        let up = Arc::clone(_guard.counters());
-                        let dn = Arc::clone(_guard.counters());
+                        // Remove the URI authority and Proxy-* headers. Release
+                        // the rewritten head before entering the relay.
+                        remote
+                            .write_all(&rewrite_plain_request(&request, extract_path_from_url(url)))
+                            .await?;
+                        // Forward only this body and hold back pipelined requests.
                         // Keep the response-head scratch out of `handle_http_inner`'s
                         // async frame. CONNECT is the dominant path and must not pay
                         // for storage used only by plain HTTP exchanges.
@@ -333,9 +326,10 @@ async fn handle_http_inner(
                             |_| None,
                             |_| None,
                             |n| {
-                                inner
-                                    .stats
-                                    .record_upload(&up, n as rill_common::atomic::Int);
+                                inner.stats.record_upload(
+                                    _guard.counters(),
+                                    n as rill_common::atomic::Int,
+                                );
                             },
                             |n| {
                                 if first && n > 0 {
@@ -343,9 +337,10 @@ async fn handle_http_inner(
                                     rill_common::diagnostics::FIRST_DOWNLOAD
                                         .record(routed_at.elapsed());
                                 }
-                                inner
-                                    .stats
-                                    .record_download(&dn, n as rill_common::atomic::Int);
+                                inner.stats.record_download(
+                                    _guard.counters(),
+                                    n as rill_common::atomic::Int,
+                                );
                             },
                         )
                         .await
