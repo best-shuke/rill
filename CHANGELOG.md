@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-26
 
 - Follow default-route notifications in global TUN mode, refresh pooled
   sessions after network changes and retry failed route exclusions.
