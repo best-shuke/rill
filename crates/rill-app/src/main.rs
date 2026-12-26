@@ -14,6 +14,7 @@ use parking_lot::RwLock;
 use rill_api::tun_config_to_listener_config;
 use rill_api::ApiServer;
 use rill_config::load_config;
+mod compat;
 use rill_config::proxy_provider::ProxyProvider;
 use rill_dns::DnsServer;
 #[cfg(feature = "listener-mixed")]
@@ -52,6 +53,10 @@ struct Args {
     /// Test configuration and exit
     #[arg(short = 't', long = "test")]
     test: bool,
+
+    /// With -t, print a JSON report of known compatibility differences
+    #[arg(long, requires = "test")]
+    compat_report: bool,
 
     /// Set geodata mode (GEOIP reads GeoIP.dat), whatever the config says
     #[arg(short = 'm', long = "geodata-mode")]
@@ -262,7 +267,7 @@ fn main() -> Result<()> {
 }
 
 #[allow(clippy::unnecessary_wraps)] // WindowsService arm uses `?`
-fn init_logging(target: &LogTarget) -> Result<Logging> {
+fn init_logging(target: &LogTarget, report: bool) -> Result<Logging> {
     // Initialize logging + log broadcast channel for GET /logs WebSocket.
     // LogBroadcastLayer sits on its own TRACE filter so it receives ALL events
     // (including DEBUG/TRACE) regardless of the fmt layer's EnvFilter. This
@@ -296,10 +301,15 @@ fn init_logging(target: &LogTarget) -> Result<Logging> {
                 tracing_subscriber::reload::Layer::new(env_filter());
             // Colour only a terminal: a front end that keeps the output as a
             // log file (FlowBar's core.log) must not get escape codes in it.
-            let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
+            use tracing_subscriber::fmt::writer::MakeWriterExt;
+            let ansi = !report && std::io::IsTerminal::is_terminal(&std::io::stdout());
+            let writer = std::io::stderr
+                .with_filter(move |_| report)
+                .or_else(std::io::stdout);
             tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
+                        .with_writer(writer)
                         .with_ansi(ansi)
                         .with_filter(filter_layer),
                 )
@@ -371,7 +381,7 @@ fn run_application(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
 ) -> Result<()> {
-    let logging = init_logging(log_target)?;
+    let logging = init_logging(log_target, args.compat_report)?;
     let log_tx = logging.tx.clone();
     let result = run_application_inner(args, log_tx, shutdown, on_ready);
 
@@ -543,6 +553,9 @@ fn run_application_inner(
             // An inbound this build did not compile would be
             // warn-skipped at startup — that must not pass a config test.
             ensure_inbounds_supported(&config)?;
+            if args.compat_report {
+                println!("{}", compat::report(&config));
+            }
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
             } else {
@@ -553,6 +566,7 @@ fn run_application_inner(
         return Ok(());
     }
 
+    rill_proxy::enable_tls_metrics();
     // Run the async runtime
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1182,6 +1196,7 @@ async fn run(
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
+    rill_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
     rill_common::happy_eyeballs::set_tcp_concurrent(config.general.tcp_concurrent);
     tunnel.update_routing(config.proxies, config.rules, config.dialer_registry);
     tunnel.spawn_background_tasks();

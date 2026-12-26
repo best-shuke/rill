@@ -130,6 +130,25 @@ FAKE2=$($H dig +short +time=2 +tries=1 @10.10.9.9 echo2.test A)
 check "C7 domain flow after the move (DNS upstream re-bound)" "ok" "$($H python3 -I "$HERE/netsvc.py" echo "$FAKE2" 7000)"
 check "C7 exclusion re-routed via up2" "*10.10.8.0/24 via 10.10.2.1 dev up2*" "$($H ip route show 10.10.8.0/24)"
 
+# Reassociate on the same NIC. A comparison of device names misses this.
+$N ip addr add 10.10.2.3/24 dev dn2
+$H ip route replace default via 10.10.2.3 dev up2
+for _ in $(seq 1 40); do
+    $H ip route show 10.10.8.0/24 | grep -q 'via 10.10.2.3 dev up2' && break
+    sleep 0.25
+done
+check "C7b same interface, new gateway" "*via 10.10.2.3 dev up2*" "$($H ip route show 10.10.8.0/24)"
+check "C7b exclusion still carries traffic" "ok" "$($H python3 -I "$HERE/netsvc.py" echo 10.10.8.8 7000)"
+measured=no
+for _ in $(seq 1 20); do
+    if $H sh -c "$API/metrics" | grep -E '^rill_stage_seconds_count\{stage="network_refresh"\} ([2-9]|[1-9][0-9]+)$' >/dev/null; then
+        measured=yes
+        break
+    fi
+    sleep 0.1
+done
+check "C7b both network refreshes measured" "yes" "$measured"
+
 # C9: dns.listen itself answers over TCP too (FlowBar points macOS's
 # resolver there; a truncated answer is retried over TCP).
 check "C9 dns.listen answers over TCP" "198.18.*" "$($H dig +tcp +short +time=2 +tries=1 -p 15353 @127.0.0.1 echo3.test A)"

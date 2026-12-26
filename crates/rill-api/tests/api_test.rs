@@ -4814,6 +4814,9 @@ async fn get_metrics_returns_prometheus_text() {
     );
 
     let body = body_string(resp).await;
+    assert!(body.contains("rill_stage_seconds_bucket{stage=\"dial\",le=\"+Inf\"}"));
+    assert!(body.contains("rill_stage_seconds_count{stage=\"first_download\"}"));
+    assert!(body.contains("rill_events_total{kind=\"dial_timeout\"}"));
     assert!(
         body.contains("rill_traffic_bytes"),
         "missing rill_traffic_bytes in metrics output"
@@ -7548,4 +7551,29 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
     });
     let state = state_with_providers(&decl, dir.path()).await;
     assert_eq!(listed_subscription_info(&state, "usage").await, None);
+}
+
+#[tokio::test]
+async fn reload_reports_pending_listener_changes_until_reverted() {
+    use base64::Engine as _;
+    let app = create_router(test_state_default());
+    for (yaml, pending) in [
+        ("mixed-port: 7891\nrules: [\"MATCH,DIRECT\"]", true),
+        ("mixed-port: 7891\nrules: [\"MATCH,REJECT\"]", true),
+        ("rules: [\"MATCH,DIRECT\"]", false),
+    ] {
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        let req = Request::put("/configs")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"payload":payload}).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            resp.headers().contains_key("x-rill-restart-required"),
+            pending
+        );
+    }
 }

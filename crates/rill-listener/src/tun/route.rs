@@ -21,6 +21,52 @@ pub(super) struct RouteGuard {
 }
 
 impl RouteGuard {
+    /// Keep working exclusions during a retry. Remember only successful
+    /// additions so a partially failed batch can be retried independently.
+    pub(super) fn reconcile(&mut self, wanted: &[Route]) -> std::io::Result<bool> {
+        // Link loss can remove kernel routes while the guard survives.
+        // Do not take ownership of a matching route installed by another app.
+        let live = self.manager.list()?;
+        let present = |route: &Route| {
+            live.iter().any(|r| {
+                main_table(r)
+                    && unicast(r)
+                    && !if_scoped(r)
+                    && r.destination() == route.destination()
+                    && r.prefix() == route.prefix()
+                    && r.if_index() == route.if_index()
+                    && r.gateway() == route.gateway()
+            })
+        };
+        let mut complete = true;
+        self.installed.retain(|r| {
+            if !present(r) {
+                return false;
+            }
+            if wanted.contains(r) {
+                return true;
+            }
+            if let Err(e) = self.manager.delete(r) {
+                debug!("tun: removing obsolete exclusion {r}: {e}");
+                complete = false;
+                return true;
+            }
+            false
+        });
+        for route in wanted {
+            if !present(route) && !self.installed.contains(route) {
+                match self.manager.add(route) {
+                    Ok(()) => self.installed.push(route.clone()),
+                    Err(e) => {
+                        warn!("tun: retrying failed exclusion {route}: {e}");
+                        complete = false;
+                    }
+                }
+            }
+        }
+        Ok(complete)
+    }
+
     /// Install one on-link route per net through interface `if_index`.
     /// Individual failures are logged and skipped so a pre-existing
     /// equivalent route does not abort listener startup.
@@ -59,16 +105,24 @@ impl RouteGuard {
     }
 }
 
-/// The physical default route of one family, as `(gateway, if_index)`: the
-/// unscoped `/0` with the lowest metric that does not go through the TUN
-/// (`tun_index`). `None` when the host has no such default — offline, or
-/// no IPv6 uplink.
-pub(super) fn default_route(
-    v6: bool,
-    tun_index: u32,
-) -> std::io::Result<Option<(Option<IpAddr>, u32)>> {
-    let routes = RouteManager::new()?.list()?;
-    Ok(routes
+/// One consistent view of both uplinks. The interface alone cannot
+/// distinguish two Wi-Fi networks or an IPv6-only gateway change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Defaults {
+    pub name: String,
+    addresses: Vec<IpAddr>,
+    v4: (Option<IpAddr>, u32),
+    v6: Option<(Option<IpAddr>, u32)>,
+}
+
+impl Defaults {
+    pub(super) fn index(&self) -> u32 {
+        self.v4.1
+    }
+}
+
+fn physical(routes: &[Route], v6: bool, tun_index: u32) -> Option<&Route> {
+    routes
         .iter()
         .filter(|r| {
             r.prefix() == 0
@@ -77,15 +131,46 @@ pub(super) fn default_route(
                 && unicast(r)
                 && !if_scoped(r)
                 && main_table(r)
+                && r.if_index().is_some_and(|i| i != tun_index)
         })
-        .filter_map(|r| {
-            let index = r.if_index().filter(|&i| i != tun_index)?;
-            Some((metric(r), r.gateway(), index))
+        .min_by_key(|r| {
+            #[cfg(target_os = "windows")]
+            if !v6 {
+                return default_candidate(r).metric;
+            }
+            metric(r)
         })
-        // The first listed wins a tie — on macOS, which has no metric, the
-        // table order decides.
-        .min_by_key(|(metric, _, _)| *metric)
-        .map(|(_, gateway, index)| (gateway, index)))
+}
+
+pub(super) fn defaults(tun_index: u32) -> std::io::Result<Option<Defaults>> {
+    let routes = RouteManager::new()?.list()?;
+    let Some(v4) = physical(&routes, false, tun_index) else {
+        return Ok(None);
+    };
+    let Some(name) = v4.if_name().cloned() else {
+        return Ok(None);
+    };
+    let key = |r: &Route| {
+        (
+            r.gateway(),
+            r.if_index().expect("physical route has an index"),
+        )
+    };
+    let v6 = physical(&routes, true, tun_index);
+    let mut addresses: Vec<_> = getifaddrs::getifaddrs()?
+        .filter(|addr| {
+            addr.index.is_some()
+                && (addr.index == v4.if_index() || addr.index == v6.and_then(Route::if_index))
+        })
+        .filter_map(|addr| addr.address.ip_addr())
+        .collect();
+    addresses.sort_unstable();
+    Ok(Some(Defaults {
+        name,
+        addresses,
+        v4: key(v4),
+        v6: v6.map(key),
+    }))
 }
 
 /// A forwarding route — not an unreachable/blackhole one (Linux, macOS;
@@ -137,6 +222,7 @@ fn main_table(_route: &Route) -> bool {
 /// routes so it keeps bypassing the device. A family without a physical
 /// default has nothing to route its exclusions through and is skipped.
 pub(super) fn exclusion_routes(nets: &[IpNet], tun_index: u32) -> std::io::Result<Vec<Route>> {
+    let table = RouteManager::new()?.list()?;
     let mut routes = Vec::with_capacity(nets.len());
     for v6 in [false, true] {
         let family: Vec<&IpNet> = nets
@@ -146,7 +232,7 @@ pub(super) fn exclusion_routes(nets: &[IpNet], tun_index: u32) -> std::io::Resul
         if family.is_empty() {
             continue;
         }
-        let Some((gateway, if_index)) = default_route(v6, tun_index)? else {
+        let Some(default) = physical(&table, v6, tun_index) else {
             warn!(
                 "tun route-exclude-address: no physical IPv{} default route — {} \
                  exclusion(s) not installed",
@@ -155,6 +241,8 @@ pub(super) fn exclusion_routes(nets: &[IpNet], tun_index: u32) -> std::io::Resul
             );
             continue;
         };
+        let gateway = default.gateway();
+        let if_index = default.if_index().expect("physical route has an index");
         for net in family {
             let mut route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
             if let Some(gateway) = gateway {
@@ -270,7 +358,7 @@ impl Drop for RouteGuard {
 /// Detect the physical interface carrying the IPv4 default route, for
 /// global route scope's outbound-socket binding (#375).
 ///
-/// - Linux reads `/proc/net/route` and returns the interface of the first
+/// - Linux reads `/proc/net/route` and returns the interface of the lowest-metric
 ///   UP `0.0.0.0/0` entry.
 /// - macOS and Windows list the routing table (`route_manager`) and return
 ///   the interface of the best `0.0.0.0/0` route — see
@@ -384,22 +472,50 @@ fn pick_default_interface(routes: impl IntoIterator<Item = DefaultCandidate>) ->
 /// flag set.
 #[cfg(any(target_os = "linux", test))]
 fn parse_default_interface(table: &str) -> Option<String> {
+    let mut best = None;
     for line in table.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        let [iface, dest, _gateway, flags, _refcnt, _use, _metric, mask, ..] = cols[..] else {
+        let [iface, dest, _gateway, flags, _refcnt, _use, cost, mask, ..] = cols[..] else {
             continue;
         };
         let up = u32::from_str_radix(flags, 16).is_ok_and(|f| f & 0x1 != 0);
         if dest == "00000000" && mask == "00000000" && up {
-            return Some(iface.to_string());
+            let Ok(cost) = cost.parse::<u32>() else {
+                continue;
+            };
+            if best.is_none_or(|(old, _)| cost < old) {
+                best = Some((cost, iface));
+            }
         }
     }
-    None
+    best.map(|(_, iface)| iface.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_default_interface, pick_default_interface, DefaultCandidate};
+
+    #[test]
+    fn linux_default_prefers_lower_metric_even_if_listed_last() {
+        let table = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 A 0003 0 0 300 00000000\nen1 00000000 B 0003 0 0 10 00000000";
+        assert_eq!(parse_default_interface(table).as_deref(), Some("en1"));
+    }
+
+    #[test]
+    fn changing_gateway_or_ipv6_changes_snapshot() {
+        let mut defaults = super::Defaults {
+            name: "en0".into(),
+            addresses: vec![],
+            v4: (Some("192.0.2.1".parse().unwrap()), 1),
+            v6: None,
+        };
+        let before = defaults.clone();
+        defaults.v4.0 = Some("192.0.2.2".parse().unwrap());
+        assert_ne!(before, defaults);
+        let before = defaults.clone();
+        defaults.v6 = Some((None, 1));
+        assert_ne!(before, defaults);
+    }
 
     fn candidate(net: &str, if_name: &str, scoped: bool, metric: u32) -> DefaultCandidate {
         let net: ipnet::IpNet = net.parse().unwrap();

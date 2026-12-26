@@ -64,7 +64,7 @@ pub(crate) struct DohSession {
     /// is never used again.
     generation: AtomicU,
     /// The server did not negotiate `h2`: use HTTP/1.1, a connection per query.
-    h1_only: AtomicBool,
+    h1_only: Mutex<Option<(Uint, Uint)>>,
 }
 
 /// A connection and the generations it was opened under.
@@ -121,7 +121,7 @@ impl DohSession {
         Self {
             slot: AsyncMutex::new(None),
             generation: AtomicU::new(0),
-            h1_only: AtomicBool::new(false),
+            h1_only: Mutex::new(None),
         }
     }
 
@@ -178,7 +178,7 @@ impl DohSession {
         H: FnOnce(Box<dyn Stream>) -> HFut,
         HFut: Future<Output = Result<Vec<u8>, ClientError>>,
     {
-        if self.h1_only.load(Ordering::Relaxed) {
+        if *self.h1_only.lock() == Some(self.current_generation()) {
             let (stream, _) = connect().await?;
             return h1(stream).await;
         }
@@ -190,10 +190,14 @@ impl DohSession {
         };
         if let Some(conn) = reused {
             match request(&conn, uri, wire).await {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    rill_common::diagnostics::Event::DnsReused.count();
+                    return Ok(answer);
+                }
                 Err(Failure::Answer(e)) => return Err(e),
                 Err(Failure::Connection(e)) => {
                     debug!("doh: kept connection failed ({e}); reconnecting");
+                    rill_common::diagnostics::Event::DnsRetry.count();
                     conn.state.kill();
                 }
             }
@@ -204,17 +208,22 @@ impl DohSession {
         // for the lock.
         if let Some(conn) = self.usable(&mut slot) {
             drop(slot);
-            return request(&conn, uri, wire).await.map_err(Failure::into_error);
+            let answer = request(&conn, uri, wire)
+                .await
+                .map_err(Failure::into_error)?;
+            rill_common::diagnostics::Event::DnsReused.count();
+            return Ok(answer);
         }
         let generation = self.current_generation();
         let (stream, h2) = connect().await?;
         if !h2 {
             debug!("doh: upstream did not negotiate h2; using HTTP/1.1");
-            self.h1_only.store(true, Ordering::Relaxed);
+            *self.h1_only.lock() = Some(generation);
             drop(slot);
             return h1(stream).await;
         }
         let conn = open(stream, generation).await?;
+        rill_common::diagnostics::Event::DnsOpened.count();
         *slot = Some(conn.clone());
         drop(slot);
         request(&conn, uri, wire).await.map_err(Failure::into_error)
@@ -507,8 +516,11 @@ mod tests {
                 .unwrap();
             assert_eq!(answer, b"h1");
         }
-        assert!(session.h1_only.load(Ordering::Relaxed));
+        assert_eq!(*session.h1_only.lock(), Some(session.current_generation()));
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+        session.reset();
+        let (addr, _, _) = h2_server().await;
+        assert_eq!(query(&session, addr, b"new").await.unwrap(), b"new-ok");
     }
 
     #[tokio::test]

@@ -3503,6 +3503,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "getifaddrs",
  "hmac",
  "ipnet",
  "libc",
@@ -3741,6 +3742,7 @@ dependencies = [
  "netlink-packet-core 0.9.0",
  "netlink-packet-route 0.33.0",
  "netlink-sys",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

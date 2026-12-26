@@ -434,6 +434,7 @@ impl DnsCache {
                 if min_remaining == Duration::MAX {
                     min_remaining = Duration::ZERO;
                 }
+                rill_common::diagnostics::Event::CacheHit.count();
                 return Some(CacheLookup {
                     ips,
                     ttl: min_remaining,
@@ -448,6 +449,7 @@ impl DnsCache {
         if expired {
             cache.pop(domain.as_ref());
         }
+        rill_common::diagnostics::Event::CacheMiss.count();
         None
     }
 
@@ -482,6 +484,9 @@ impl DnsCache {
             .copied()
             .filter(|ip| families.contains_ip(*ip))
             .collect();
+        if !ips.is_empty() {
+            rill_common::diagnostics::Event::StaleHit.count();
+        }
         (!ips.is_empty()).then_some(ips)
     }
 

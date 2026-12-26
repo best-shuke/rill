@@ -244,6 +244,9 @@ pub struct RawConfig {
     /// instead of racing them 250 ms apart (RFC 8305). See
     /// `rill_common::happy_eyeballs`.
     pub tcp_concurrent: Option<bool>,
+    /// Measure the HTTP exchange separately from the dial and TLS handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_delay: Option<bool>,
     /// `connection-notes: true` records a timestamped account of how each
     /// TCP connection was handled (fake-IP reversal, DNS lookups, matched
     /// rule, dial, close), served by `GET /connections/{id}`. A rill
@@ -457,6 +460,9 @@ pub struct RawSimpleObfs {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawDns {
+    /// Retained for compatibility reporting. DoH negotiates h2 or HTTP/1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_h3: Option<bool>,
     pub enable: Option<bool>,
     pub listen: Option<String>,
     pub enhanced_mode: Option<String>,

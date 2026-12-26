@@ -37,6 +37,14 @@ pub enum UrlTestError {
     Transport(String),
 }
 
+static UNIFIED_DELAY: AtomicBool = AtomicBool::new(false);
+
+/// When enabled, report only the GET-to-status interval. One request and
+/// the same end-to-end deadline apply to both measurement modes.
+pub fn set_unified_delay(enabled: bool) {
+    UNIFIED_DELAY.store(enabled, Ordering::Relaxed);
+}
+
 /// Probe a proxy by dialing the target, issuing an HTTP/1.1 `GET`, and
 /// reading the status line. Returns the total elapsed milliseconds on
 /// success (status within `expected`), otherwise a classified error.
@@ -63,6 +71,7 @@ pub async fn url_test(
         Err(e) => return Err(UrlTestError::Transport(e)),
     };
 
+    let unified = UNIFIED_DELAY.load(Ordering::Relaxed);
     let start = Instant::now();
     // `Tunnel` marks this dial as a health probe rather than user traffic.
     // mihomo solves the same problem by threading an explicit `touch` flag
@@ -84,8 +93,9 @@ pub async fn url_test(
 
     let fut = probe_once(adapter, metadata, parsed, ranges);
     match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(())) => {
-            let delay = start.elapsed().as_millis().min(u16::MAX as u128) as u16;
+        Ok(Ok(exchange)) => {
+            let elapsed = if unified { exchange } else { start.elapsed() };
+            let delay = elapsed.as_millis().min(u16::MAX as u128) as u16;
             // Collapse sub-millisecond probes to 1 so callers can treat 0 as
             // the "probe did not complete" sentinel when they choose to.
             let delay = delay.max(1);
@@ -849,7 +859,7 @@ async fn probe_once(
     metadata: rill_common::Metadata,
     parsed: ParsedUrl,
     ranges: Vec<(u16, u16)>,
-) -> Result<(), String> {
+) -> Result<Duration, String> {
     let conn = adapter
         .dial_tcp(&metadata)
         .await
@@ -875,7 +885,7 @@ async fn send_get_and_check<S>(
     mut stream: S,
     parsed: &ParsedUrl,
     ranges: &[(u16, u16)],
-) -> Result<(), String>
+) -> Result<Duration, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -908,6 +918,7 @@ where
     .map_err(|_| "request too large for buffer".to_string())?;
     let remaining = cursor.len();
     let written = buf.len() - remaining;
+    let started = Instant::now();
     stream
         .write_all(&buf[..written])
         .await
@@ -917,7 +928,7 @@ where
     let status = read_status_line(&mut stream).await?;
     trace!(status, "url_test: received status");
     if ranges.iter().any(|(lo, hi)| status >= *lo && status <= *hi) {
-        Ok(())
+        Ok(started.elapsed())
     } else {
         Err(format!("unexpected status {status}"))
     }

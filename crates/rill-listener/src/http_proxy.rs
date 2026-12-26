@@ -254,11 +254,13 @@ async fn handle_http_inner(
             write_bad_gateway(stream).await?;
             return Err("unmapped fake-ip destination".into());
         }
+        let routed_at = std::time::Instant::now();
         let admission = inner.tcp_admission();
         let Some(target) = Box::pin(inner.resolve_proxy_lazy(&mut metadata)).await else {
             write_bad_gateway(stream).await?;
             return Err("no matching rule".into());
         };
+        rill_common::diagnostics::ROUTING.record(routed_at.elapsed());
 
         info!(
             "{} --> {} match {}({}) using {}",
@@ -324,6 +326,7 @@ async fn handle_http_inner(
                         // half-close semantics.
                         let mut remote = ShutdownGate::new(remote, &pass_upstream_shutdown);
 
+                        let mut first = true;
                         match copy_bidirectional_tracked(
                             &mut *client,
                             &mut remote,
@@ -335,6 +338,11 @@ async fn handle_http_inner(
                                     .record_upload(&up, n as rill_common::atomic::Int);
                             },
                             |n| {
+                                if first && n > 0 {
+                                    first = false;
+                                    rill_common::diagnostics::FIRST_DOWNLOAD
+                                        .record(routed_at.elapsed());
+                                }
                                 inner
                                     .stats
                                     .record_download(&dn, n as rill_common::atomic::Int);

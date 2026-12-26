@@ -3,6 +3,7 @@ use crate::statistics::Statistics;
 use crate::tunnel::{ResolvedTarget, TunnelInner};
 use rill_common::conn_note;
 use rill_common::conn_notes::{self, ConnNotes};
+use rill_common::diagnostics;
 use rill_common::{dial_with_retry, Metadata, ProxyAdapter, ProxyConn};
 use smallvec::{smallvec, SmallVec};
 use smol_str::SmolStr;
@@ -397,6 +398,7 @@ async fn route_inbound_tcp_scoped<C>(
         return;
     }
 
+    let routed_at = std::time::Instant::now();
     let admission = inner.tcp_admission();
 
     // Match rules with lazy enrichment: DNS pre-resolution and process
@@ -409,6 +411,7 @@ async fn route_inbound_tcp_scoped<C>(
         );
         return;
     };
+    diagnostics::ROUTING.record(routed_at.elapsed());
 
     info!(
         "{} --> {} match {}({}) using {}",
@@ -484,6 +487,7 @@ async fn route_inbound_tcp_scoped<C>(
                             .stats
                             .record_upload(&up, prefix.len() as rill_common::atomic::Int);
                     }
+                    let mut first = true;
                     match copy_bidirectional_tracked(
                         conn,
                         &mut remote,
@@ -495,6 +499,10 @@ async fn route_inbound_tcp_scoped<C>(
                                 .record_upload(&up, n as rill_common::atomic::Int);
                         },
                         |n| {
+                            if first && n > 0 {
+                                first = false;
+                                diagnostics::FIRST_DOWNLOAD.record(routed_at.elapsed());
+                            }
                             inner
                                 .stats
                                 .record_download(&dn, n as rill_common::atomic::Int);

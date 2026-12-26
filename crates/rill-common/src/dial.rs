@@ -118,7 +118,8 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_dial_timeout(via, async {
+    let started = std::time::Instant::now();
+    let result = with_dial_timeout(via, async {
         let mut backoff = RETRY_BACKOFF;
         let mut attempt = 1;
         loop {
@@ -129,6 +130,7 @@ where
                     {
                         return Err(err);
                     }
+                    crate::diagnostics::Event::DialRetry.count();
                     tracing::debug!("dial via {via} failed ({err}); retrying");
                     crate::conn_note!(Dial, "Failed ({err}); retrying");
                     tokio::time::sleep(backoff).await;
@@ -139,7 +141,12 @@ where
             }
         }
     })
-    .await
+    .await;
+    crate::diagnostics::DIAL.record(started.elapsed());
+    if let Err(e) = &result {
+        crate::diagnostics::Event::dial_failure(e).count();
+    }
+    result
 }
 
 #[cfg(test)]

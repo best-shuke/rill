@@ -35,7 +35,7 @@ tun:
   dns-hijack:
     - any:53                      # answer DNS entering the tun in-process
     - tcp://any:53                # ... over TCP too
-  strict-route: true              # without IPv6, IPv6 cannot bypass the proxy
+  strict-route: true              # Linux blocks global IPv6 when TUN has IPv4 only
 
 proxies:
   # ... your outbounds ...
@@ -104,8 +104,7 @@ side-steps the entire problem class:
 
 The trade-off: **traffic that never does a DNS lookup (IP-literal
 connections) is not captured.** For domain-based traffic — the overwhelming
-majority — capture is complete. Global capture ("route everything") is the
-opt-in `auto-route: global` mode below (#375).
+majority — capture is complete. The default global scope is described below.
 
 Consequences:
 
@@ -160,10 +159,14 @@ tun:
 What global routing does on top of the routes, matching mihomo:
 
 - **Follows the default route** (`auto-detect-interface`). Unless
-  `outbound-interface` pins one, the physical interface is re-detected
-  every 2 s; when the host moves (Wi-Fi to Ethernet, a dock), outbound
-  sockets bind to the new interface and `route-exclude-address` is
-  re-pointed at its gateway. Sockets bound to the old one go down with it.
+  `outbound-interface` pins one, route notifications trigger a fresh
+  snapshot of the default interfaces, gateways and addresses. A 15 s
+  fallback scan covers missed events and long sleep. Without notifications
+  or while offline the listener polls every 2 s. A gateway change on the
+  same NIC also refreshes exclusions. Failed additions are retried.
+  Network changes retire pooled upstream sessions and UDP flows and clear
+  real DNS answers. Fake-IP assignments survive. Existing TCP relays can
+  continue if their underlying transports survive.
 - **`strict-route`**: with IPv6 off, global IPv6 is made unreachable
   (`unreachable ::/1` and `8000::/1`, Linux) so it cannot leave by the
   physical interface. On-link prefixes (the LAN, link-local) stay

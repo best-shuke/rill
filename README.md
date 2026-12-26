@@ -4,10 +4,10 @@
 
 目标是在 FlowBar 的用法下和 mihomo 效果一致，同时更轻、更快：
 
-- **配置兼容**：mihomo 的 YAML 配置直接使用，节点、策略组、规则、DNS、rule / proxy providers 原样生效。
+- **配置兼容**：支持常见的 mihomo YAML、策略组、规则、DNS 和 providers，迁移前可用 `-t --compat-report` 检查已知差异。
 - **TUN 接管全部流量**：macOS、Linux、Windows，行为对齐 mihomo 的 `tun` 段。
-- **轻量**：常驻内存约为 mihomo 的三分之一，二进制更小。
-- **快**：TUN 下多连接并发吞吐是 mihomo `system` 栈的 2.4–2.6 倍（[基准](docs/benchmarks/tun-inbound-2026-10.md)）。
+- **轻量**：在 [0.2.0 的 3479 条规则测试](CHANGELOG.md)中，空闲 RSS 为 18.7 MB，同机 mihomo 为 40 MB。
+- **快**：Linux TUN 在指定工作负载下的多连接并发吞吐是 mihomo `system` 栈的 2.4–2.6 倍（[基准](docs/benchmarks/tun-inbound-2026-10.md)）。
 
 ## 状态
 
@@ -20,11 +20,9 @@
 - 入站：mixed / HTTP / SOCKS5、TProxy、TUN
 - REST API：mihomo 兼容的 `/proxies`、`/configs`、`/version` 等
 
-正在做（按优先级）：
+全局 TUN 已支持默认路由变化、路由排除和 TCP / UDP DNS 劫持。IPv6 和严格路由的支持范围见 [TUN 平台说明](docs/tun.md)。GEOIP 支持 `geoip.metadb` 和 `geodata-mode: true` 下的 `GeoIP.dat`。
 
-1. TUN 与 mihomo 行为对齐：`auto-route` 全局接管、`strict-route`、`route-exclude-address`、跟随网络切换、TCP DNS 劫持、不改系统 DNS
-2. Geo 数据库与 mihomo 一致：`geoip.metadb`、`GeoIP.dat`（`geodata-mode`）、校验阶段下载
-3. 补齐协议：TUIC、WireGuard、Hysteria、SSR 等
+[运行诊断和验收方法](docs/desktop-diagnostics.md)涵盖配置检查、需要重启的变更、连接耗时、失败分类和回归测试。TUIC、WireGuard 等协议仍未支持。
 
 和 mihomo 的已知差异见 [docs/migration-from-go-mihomo.md](docs/migration-from-go-mihomo.md)。
 

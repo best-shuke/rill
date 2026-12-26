@@ -15,6 +15,16 @@ pub mod direct;
 pub mod dns_out;
 pub mod group;
 pub mod health;
+
+/// Connect the transport timing hook to the engine's aggregate counters.
+pub fn enable_tls_metrics() {
+    rill_transport::tls::observe_handshakes(|elapsed, success| {
+        rill_common::diagnostics::TLS.record(elapsed);
+        if !success {
+            rill_common::diagnostics::Event::TlsError.count();
+        }
+    });
+}
 pub mod http_adapter;
 #[cfg(feature = "mux")]
 pub mod mux;

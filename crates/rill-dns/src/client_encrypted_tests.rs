@@ -339,3 +339,47 @@ async fn doh_over_h2_keeps_one_connection() {
     client.query("d.example", RecordType::A).await.unwrap();
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn dot_reuses_validated_stream_then_redials_on_eof_and_reset() {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der());
+    let cert = certified.cert.der().clone();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key.into())
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = DnsClient::dot(listener.local_addr().unwrap(), "localhost");
+    let tls = TlsLayer::new(&TlsConfig {
+        additional_roots: vec![cert.to_vec()],
+        ..TlsConfig::new("localhost")
+    })
+    .unwrap();
+    assert!(client.tls.set(Ok(tls)).is_ok());
+    let peer = tokio::spawn(async move {
+        for count in [2, 1, 1] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(socket).await.unwrap();
+            for _ in 0..count {
+                let mut msg = Message::from_bytes(&read_lp(&mut stream).await.unwrap()).unwrap();
+                msg.metadata.message_type = MessageType::Response;
+                write_lp(&mut stream, &msg.to_bytes().unwrap())
+                    .await
+                    .unwrap();
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    for name in ["a.example", "b.example", "c.example"] {
+        client.query(name, RecordType::A).await.unwrap();
+    }
+    assert_eq!(client.reset_connections(), 1);
+    client.query("d.example", RecordType::A).await.unwrap();
+    peer.await.unwrap();
+}

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Follow default-route notifications in global TUN mode, refresh pooled
+  sessions after network changes and retry failed route exclusions.
+- Rebuild DNS when strict validation or the effective GeoIP mode changes.
+  Reuse validated direct DoT streams. Re-evaluate DoH protocol negotiation
+  after a pool reset.
+- Support `unified-delay` for HTTP exchange timing. Add a JSON compatibility
+  report, a listener restart hint on reload and process-wide stage timing
+  and error metrics. See [desktop diagnostics](docs/desktop-diagnostics.md).
+- Check the built binaries against loopback DNS, proxy traffic and config
+  reloads on native desktop runners. Exercise Linux TUN changes in network
+  namespaces before packaging.
+
 ## 0.2.1 — 2026-11-08
 
 - A mixed / http / socks entry in `listeners:` honours its `users:`, as

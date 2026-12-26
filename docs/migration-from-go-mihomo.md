@@ -30,7 +30,9 @@ rill -f config.yaml -t
 
 Hard errors (Class A divergences) print the upstream field name and the
 rejection reason. Warnings (Class B) print once at startup and the config
-loads. If `-t` exits 0, the config will load.
+loads. A successful check means validation passed. Binding ports and contacting
+remote providers can still fail at runtime. See the [JSON compatibility
+report](desktop-diagnostics.md) for selected ignored fields and fallbacks.
 
 ---
 
@@ -473,16 +475,17 @@ Supported in M1.E-1. URL syntax:
 
 ```yaml
 nameserver:
-  - https://1.1.1.1/dns-query#cloudflare-dns.com    # DoH with SNI
-  - tls://8.8.8.8:853#dns.google                    # DoT with SNI
+  - https://1.1.1.1/dns-query#sni=cloudflare-dns.com    # DoH with SNI
+  - tls://8.8.8.8:853#sni=dns.google                    # DoT with SNI
   - udp://223.5.5.5:53                               # Plain UDP (unchanged)
 ```
 
 A DoH upstream is queried over one kept HTTP/2 connection, as in mihomo:
 pinged after 30 s of silence, closed after 5 min unused, retired at once on
 a network change. A server that does not negotiate `h2` over ALPN is served
-over HTTP/1.1, one connection per query. DoT opens a connection per query,
-as mihomo does. `#h3=true` / `prefer-h3` are ignored (HTTP/2 is used).
+over HTTP/1.1, one connection per query. Direct DoT reuses validated TLS
+streams for up to 30 seconds of idle time. Proxied DoT evaluates its route
+on each query. `#h3=true` / `prefer-h3` are ignored (HTTP/2 is used).
 The `minimal` build bundle leaves the kept connection out (rill-dns's
 `doh-h2` feature) and opens an HTTP/1.1 connection per DoH query.
 
@@ -497,7 +500,7 @@ cache does.
 **`default-nameserver` required when encrypted upstream uses a hostname** (not
 an IP literal). If you specify `https://cloudflare-dns.com/dns-query` without
 `default-nameserver`, config load fails with a clear error. Hard-coded IP
-literals (`https://1.1.1.1/dns-query#cloudflare-dns.com`) do not need a
+literals (`https://1.1.1.1/dns-query#sni=cloudflare-dns.com`) do not need a
 bootstrap server.
 
 ### fake-ip mode
@@ -665,7 +668,7 @@ Most common format from public providers. Typical issues:
 ### Type 3: Transparent proxy (tproxy, Linux)
 
 1. **TUN users** — rill has a `tun:` section (feature `listener-tun`,
-   fake-ip-scoped; see `docs/tun.md`), or use `tproxy-port` with nftables
+   global routing by default, with an optional fake-IP scope; see `docs/tun.md`), or use `tproxy-port` with nftables
    `TPROXY`/`REDIRECT` rules.
 2. **`redir-port`** — not supported. Use `tproxy-port`.
 3. **PROCESS-NAME / PROCESS-PATH rules** — platform lookup wired (Linux netlink,

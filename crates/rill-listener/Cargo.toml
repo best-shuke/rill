@@ -22,6 +22,7 @@ listener-tun = [
     "dep:lwip",
     "dep:futures",
     "dep:route_manager",
+    "dep:getifaddrs",
     "dep:rill-dns",
     "dep:ipnet",
     "dep:windows-sys",
@@ -50,7 +51,8 @@ smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
 lwip = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-route_manager = { workspace = true, optional = true }
+getifaddrs = { version = "0.6", optional = true }
+route_manager = { workspace = true, optional = true, features = ["async"] }
 rill-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
 # listener-shadowsocks

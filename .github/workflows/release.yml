@@ -78,6 +78,9 @@ jobs:
       - name: Build
         shell: bash
         run: |
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            export RILL_VERSION_SUFFIX="-dev+${GITHUB_SHA::7}"
+          fi
           # Desktop builds include full plus the opt-in XPro protocol.
           if [ "${{ runner.os }}" = "macOS" ]; then
             export MACOSX_DEPLOYMENT_TARGET=13.0
@@ -87,6 +90,22 @@ jobs:
           else
             cargo build --release --locked --target ${{ matrix.target }} --bin rill --features "$RILL_FEATURES"
           fi
+
+      - name: Validate native desktop binary and JSON report
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=target/${{ matrix.target }}/release/rill
+          if [ "${{ runner.os }}" = "Windows" ]; then bin="$bin.exe"; fi
+          python="$(command -v python3 || command -v python)"
+          "$python" tests/desktop_smoke.py "$bin"
+
+      - name: Verify global TUN and gateway changes in isolated network namespaces
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          command -v dig || { sudo apt-get update && sudo apt-get install -y dnsutils; }
+          sudo bash tests/tun-global/tun-e2e.sh "target/${{ matrix.target }}/release/rill"
 
       - name: Package
         id: pkg

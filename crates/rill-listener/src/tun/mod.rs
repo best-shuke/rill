@@ -63,6 +63,7 @@
 
 mod device;
 mod dns;
+mod follow;
 #[cfg(target_os = "windows")]
 mod local_dns;
 mod outbound_binding;
@@ -910,7 +911,8 @@ impl TunListener {
         // the default route. Weak, so it never extends the device's life
         // past the pumps (teardown order, see `device::PumpEnd`).
         if global && cfg.outbound_interface.is_none() {
-            tasks.spawn(follow_default_interface(
+            tasks.spawn(follow::follow_default_interface(
+                self.tunnel.clone(),
                 Arc::downgrade(&device),
                 if_index,
                 cfg.route_exclude_address.clone(),
@@ -1149,77 +1151,6 @@ fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipne
         .chain(v6.iter().filter(|_| ipv6))
         .map(|net| net.parse().expect("static CIDR parses"))
         .collect()
-}
-
-/// How often global scope re-checks the default route for an interface
-/// change.
-const DEFAULT_ROUTE_POLL: Duration = Duration::from_secs(2);
-
-/// mihomo's `auto-detect-interface` for global scope: re-detect the
-/// physical default interface every [`DEFAULT_ROUTE_POLL`] and, when the
-/// host moved to another one (Wi-Fi to Ethernet, a dock, a new adapter),
-/// bind outbound sockets there and re-point `route-exclude-address` at the
-/// new gateway. Sockets already bound to the old interface go down with
-/// it; new dials take the new one. With no default route at all (offline,
-/// mid-switch) the current binding stays until one appears.
-async fn follow_default_interface(
-    device: std::sync::Weak<TunDevice>,
-    tun_index: u32,
-    exclude: Vec<ipnet::IpNet>,
-) {
-    let mut tick = tokio::time::interval(DEFAULT_ROUTE_POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
-    loop {
-        tick.tick().await;
-        let Ok(Ok(detected)) = tokio::task::spawn_blocking(route::default_interface).await else {
-            continue;
-        };
-        let Some(dev) = device.upgrade() else {
-            return;
-        };
-        let current = dev
-            .iface_guard
-            .lock()
-            .as_ref()
-            .map(|b| b.interface().to_owned());
-        if current.as_deref() == Some(detected.as_str()) {
-            continue;
-        }
-        let binding = match OutboundBinding::install(Some(&detected)) {
-            Ok(binding) => binding,
-            Err(e) => {
-                warn!("tun: default route moved to '{detected}' but re-binding failed: {e}");
-                continue;
-            }
-        };
-        binding.commit();
-        drop(dev.iface_guard.lock().replace(binding));
-        // Restore the old interface's filter, loosen the new one's.
-        *dev.rp_guard.lock() = route::RpFilterGuard::loosen(&detected);
-        info!(
-            "tun: default route moved from '{}' to '{detected}' — outbound sockets now bind there",
-            current.as_deref().unwrap_or("none")
-        );
-        if exclude.is_empty() {
-            continue;
-        }
-        let stale = dev.exclude_guard.lock().take();
-        let nets = exclude.clone();
-        // Route edits block (PowerShell on Windows): off the runtime.
-        let fresh = tokio::task::spawn_blocking(move || {
-            drop(stale);
-            RouteGuard::install(route::exclusion_routes(&nets, tun_index)?, true)
-        })
-        .await;
-        match fresh {
-            Ok(Ok(guard)) => *dev.exclude_guard.lock() = Some(guard),
-            Ok(Err(e)) => warn!("tun route-exclude-address: re-routing after the move failed: {e}"),
-            Err(join_err) => {
-                warn!("tun route-exclude-address: re-routing task panicked: {join_err}");
-            }
-        }
-    }
 }
 
 /// Device name to try on creation `attempt` (0-based).

@@ -54,6 +54,15 @@ pub(crate) mod boring_backend;
 pub(crate) mod boring_stream;
 pub mod distrust;
 
+type HandshakeObserver = fn(std::time::Duration, bool);
+static OBSERVER: std::sync::OnceLock<HandshakeObserver> = std::sync::OnceLock::new();
+
+/// Install an optional process-wide observer for completed BoringSSL handshakes.
+/// Receives only elapsed time and success. The first registration wins.
+pub fn observe_handshakes(observer: HandshakeObserver) {
+    let _ = OBSERVER.set(observer);
+}
+
 use boring_backend::{BoringInner, LazyBoringInner};
 
 // ─── Config structs ───────────────────────────────────────────────────────────

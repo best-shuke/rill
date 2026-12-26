@@ -642,3 +642,64 @@ async fn deferred_trusttunnel_provider_does_not_block_startup_or_listeners() {
     let _ = child.kill().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn compat_report_is_json_and_does_not_echo_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, "secret: private-key\nunified-delay: true\ndns:\n  enable: true\n  prefer-h3: true\n  nameserver: ['https://1.1.1.1/dns-query#h3=true']\nrules: ['MATCH,DIRECT']\n").unwrap();
+    let output = offline_command()
+        .args(["--offline", "--compat-report", "-d"])
+        .arg(dir.path())
+        .arg("-f")
+        .arg(path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["effective"]["unified_delay"], true);
+    assert_eq!(report["effective"]["rules"], 1);
+    assert_eq!(report["issues"].as_array().unwrap().len(), 2);
+    let text = report.to_string();
+    assert!(!text.contains("private-key") && !text.contains("1.1.1.1"));
+}
+
+#[tokio::test]
+async fn migration_guide_dns_example_loads_in_strict_mode() {
+    let guide = include_str!("../../../docs/migration-from-go-mihomo.md");
+    let snippet = guide
+        .split_once("### Encrypted upstreams")
+        .unwrap()
+        .1
+        .split_once("```yaml\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let yaml = format!(
+        "strict: true\ndns:\n  enable: true\n  {}\n",
+        snippet.trim().replace('\n', "\n  ")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let output = offline_command()
+        .args(["--offline", "-d"])
+        .arg(dir.path())
+        .arg("-f")
+        .arg(path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

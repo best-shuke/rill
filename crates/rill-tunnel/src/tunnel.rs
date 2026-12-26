@@ -1169,13 +1169,7 @@ impl Tunnel {
     where
         I: IntoIterator<Item = Arc<dyn Proxy>>,
     {
-        let route = self.inner.route();
-        let adapters = rill_common::reset_sessions_reachable(
-            route.proxies.values().cloned().chain(extra_roots),
-        );
-        drop(route);
-        let dns = self.resolver().reset_connections();
-        rill_dns::reset_pooled_connections();
+        let (adapters, dns) = self.reset_upstreams(extra_roots);
         let tcp = match tcp {
             TrackedTcp::Cancel => self.inner.stats.close_all_connections_counted(),
             TrackedTcp::AlreadyCancelled => 0,
@@ -1193,6 +1187,29 @@ impl Tunnel {
              of {adapters} adapters"
         );
         flush
+    }
+
+    /// Refresh network-bound state after a physical route change. Established
+    /// TCP flows can still work on the old interface. Fake IP mappings remain
+    /// valid even when the network supplying real answers changes.
+    pub fn refresh_network_sessions(&self) {
+        self.reset_upstreams([]);
+        self.resolver().clear_cache();
+        self.close_all_udp_sessions();
+    }
+
+    fn reset_upstreams(
+        &self,
+        extra_roots: impl IntoIterator<Item = Arc<dyn Proxy>>,
+    ) -> (usize, usize) {
+        let route = self.inner.route();
+        let adapters = rill_common::reset_sessions_reachable(
+            route.proxies.values().cloned().chain(extra_roots),
+        );
+        drop(route);
+        let dns = self.resolver().reset_connections();
+        rill_dns::reset_pooled_connections();
+        (adapters, dns)
     }
 
     fn install_routing(&self, route: Arc<RouteTable>) -> Arc<RouteTable> {
@@ -2464,6 +2481,21 @@ mod tests {
             survivor.run_until_closed(async { "relay" }).await,
             Some("relay")
         );
+    }
+
+    #[tokio::test]
+    async fn network_refresh_retires_sessions_without_cancelling_tracked_tcp() {
+        let tunnel = test_tunnel();
+        let proxy = ResetCounting::new(vec![]);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("leaf".into(), Arc::clone(&proxy) as Arc<dyn Proxy>);
+        tunnel.update_routing(proxies, vec![], Default::default());
+        let tcp = tracked_tcp(&tunnel);
+        let udp = tunnel.inner().udp_flush_watch();
+        tunnel.refresh_network_sessions();
+        assert_eq!(proxy.resets(), 1);
+        assert!(udp.is_flushed());
+        assert_eq!(tcp.run_until_closed(async { 42 }).await, Some(42));
     }
 
     fn fake_ip_tunnel(range: &str) -> Tunnel {

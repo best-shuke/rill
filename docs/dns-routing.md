@@ -61,9 +61,9 @@ The suffix also carries mihomo's `&key=value` parameters:
 | `ecs=1.2.3.0/24` | EDNS Client Subnet on every query; a bare address is a full-length prefix |
 | `ecs-override=true` | Accepted; queries never carry a client's own subnet, so `ecs` always applies |
 | `disable-ipv4=true`, `disable-ipv6=true`, `disable-qtype-<n>=true` | That query type is answered locally with an empty NOERROR |
-| `h3=true` | Accepted with a warning: DoH uses HTTP/1.1 |
+| `h3=true` | Ignored. DoH negotiates HTTP/2 with HTTP/1.1 fallback in full builds |
 
-Other parameters are ignored with a warning, as mihomo ignores them, so a
+Other parameters are logged at info level and ignored, as mihomo ignores them, so a
 subscription carrying one still loads. When several bare names appear,
 the last one is the outbound.
 

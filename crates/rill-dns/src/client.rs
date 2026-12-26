@@ -253,7 +253,7 @@ pub struct DnsClient {
     /// `skip-cert-verify` warning is logged once per upstream, not per query.
     #[cfg(feature = "encrypted")]
     tls: OnceLock<Result<TlsLayer, String>>,
-    /// Idle direct `tcp://` connections. Streams are checked out for the whole
+    /// Idle TCP and DoT connections. Streams are checked out for the whole
     /// exchange and returned only after the DNS response is fully validated.
     tcp_pool: TcpPool,
     /// The kept HTTP/2 connection of a DoH upstream (`crate::doh`).
@@ -280,11 +280,31 @@ struct PoolGeneration {
     local: Uint,
 }
 
-/// A pooled `tcp://` stream plus the [`PoolGeneration`] captured before its
+/// A pooled TCP or DoT stream plus the [`PoolGeneration`] captured before its
 /// socket was created.
 struct PooledTcp {
-    stream: TcpStream,
+    stream: DnsStream,
     generation: PoolGeneration,
+}
+
+enum DnsStream {
+    Plain(TcpStream),
+    #[cfg(feature = "encrypted")]
+    Tls(Box<dyn rill_transport::Stream>),
+}
+
+impl DnsStream {
+    async fn exchange(
+        &mut self,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        match self {
+            Self::Plain(stream) => tcp_message_exchange(stream, wire, expected).await,
+            #[cfg(feature = "encrypted")]
+            Self::Tls(stream) => tcp_message_exchange(stream, wire, expected).await,
+        }
+    }
 }
 
 impl TcpPool {
@@ -665,7 +685,13 @@ impl DnsClient {
         }
         let wire = msg.to_bytes()?;
         let expected = ExpectedResponse { id, query };
-        self.exchange(&wire, &expected).await
+        let started = std::time::Instant::now();
+        let result = self.exchange(&wire, &expected).await;
+        rill_common::diagnostics::DNS.record(started.elapsed());
+        if result.is_err() {
+            rill_common::diagnostics::Event::DnsError.count();
+        }
+        result
     }
 
     /// Convenience: resolve every enabled address for `name`. A and AAAA are
@@ -852,9 +878,7 @@ impl DnsClient {
     /// [`TCP_POOL_IDLE_TIMEOUT`] closes a stream before it has been idle
     /// long enough to be silently dropped, so the common path after a quiet
     /// period is a plain connect rather than a reuse attempt that has to
-    /// time out first. This pool serves plain `tcp://`; DoH keeps one
-    /// HTTP/2 connection instead (`crate::doh`) and DoT still pays a TLS
-    /// handshake per query, as in mihomo.
+    /// time out first. This pool serves direct TCP and DoT. DoH uses its own HTTP/2 session.
     /// Test hook: shorten the pooled-stream idle window so reaping can be
     /// exercised without sleeping for the production timeout.
     #[cfg(test)]
@@ -878,11 +902,13 @@ impl DnsClient {
         let pooled_budget = pooled_budget.min(Duration::from_millis(250));
 
         if let Some(mut pooled) = pooled {
-            let attempt = tcp_message_exchange(&mut pooled.stream, wire, expected);
+            let attempt = pooled.stream.exchange(wire, expected);
             if let Ok(Ok(response)) = tokio::time::timeout(pooled_budget, attempt).await {
+                rill_common::diagnostics::Event::DnsReused.count();
                 self.tcp_pool.push(pooled).await;
                 return Ok(response);
             }
+            rill_common::diagnostics::Event::DnsRetry.count();
             // Timeout or error: drop the (possibly desynced/half-closed)
             // stream and reconnect. Do not return a timed-out reused stream
             // to the pool.
@@ -891,8 +917,21 @@ impl DnsClient {
         // Captured before the socket exists: a reset racing the connect
         // must retire this stream too (issue #695).
         let generation = self.tcp_pool.generation();
-        let mut stream = connect_upstream(addr).await?;
-        let response = tcp_message_exchange(&mut stream, wire, expected).await?;
+        let mut stream = match &self.transport {
+            #[cfg(feature = "encrypted")]
+            Transport::Dot { sni, .. } => DnsStream::Tls(
+                dot_connect(
+                    addr,
+                    self.server_host.as_deref().unwrap_or(sni),
+                    self.proxy.as_ref(),
+                    self.tls(sni, DOT_ALPN)?,
+                )
+                .await?,
+            ),
+            _ => DnsStream::Plain(connect_upstream(addr).await?),
+        };
+        rill_common::diagnostics::Event::DnsOpened.count();
+        let response = stream.exchange(wire, expected).await?;
         self.tcp_pool.push(PooledTcp { stream, generation }).await;
         Ok(response)
     }
@@ -918,6 +957,11 @@ impl DnsClient {
             Transport::RCode { .. } => Err(ClientError::Protocol(
                 "rcode transport should not perform network exchange",
             )),
+            #[cfg(feature = "encrypted")]
+            Transport::Dot { addr, .. } if self.proxy.is_none() => {
+                self.tcp_exchange_pooled(*addr, wire, expected).await
+            }
+            // Re-evaluate dynamic proxy routes for each query.
             #[cfg(feature = "encrypted")]
             Transport::Dot { addr, sni } => {
                 let response = dot_exchange(
@@ -982,8 +1026,8 @@ fn decode_validated_response(
     Ok(response)
 }
 
-async fn tcp_message_exchange(
-    stream: &mut TcpStream,
+async fn tcp_message_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
@@ -1375,16 +1419,26 @@ async fn dot_exchange(
     proxy: Option<&DnsProxy>,
     tls: &TlsLayer,
 ) -> Result<Vec<u8>, ClientError> {
+    let mut stream = dot_connect(addr, host, proxy, tls).await?;
+    write_lp(&mut stream, wire).await?;
+    read_lp(&mut stream).await
+}
+
+#[cfg(feature = "encrypted")]
+async fn dot_connect(
+    addr: SocketAddr,
+    host: &str,
+    proxy: Option<&DnsProxy>,
+    tls: &TlsLayer,
+) -> Result<Box<dyn rill_transport::Stream>, ClientError> {
     let tcp = encrypted_stream(addr, host, proxy).await?;
-    let mut stream = tls.connect(tcp).await.map_err(|e| match e {
+    tls.connect(tcp).await.map_err(|e| match e {
         // `TransportError::Io` still carries the raw errno (#680);
         // stringifying it here would re-flatten an `EMFILE`-class
         // handshake failure into a context-less `Tls` (#682).
         rill_transport::TransportError::Io(io_err) => ClientError::Io(io_err),
         other => ClientError::Tls(other.to_string()),
-    })?;
-    write_lp(&mut stream, wire).await?;
-    read_lp(&mut stream).await
+    })
 }
 
 /// Maximum DoH response size (HTTP/1.1 headers + DNS body), in bytes.

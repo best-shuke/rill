@@ -712,6 +712,9 @@ impl BoringInner {
         // `InsecureSkipVerify` and replaces verification with a SHA-256
         // pin check, so it installs `SSL_set_custom_verify` instead —
         // the callback then owns the accept/reject decision entirely.
+        let timing = super::OBSERVER
+            .get()
+            .map(|callback| (callback, std::time::Instant::now()));
         let handshake = if self.verify_name.is_some() || self.cert_pin.is_some() {
             // `verify_name`-only (no pin): `into_ssl` would seed the verify
             // param with `server_name` (hosts for DNS names, ip for IP
@@ -761,6 +764,9 @@ impl BoringInner {
             tokio_boring::connect(cfg, &self.server_name, inner).await
         };
 
+        if let Some((callback, start)) = timing {
+            callback(start.elapsed(), handshake.is_ok());
+        }
         match handshake {
             Ok(tls_stream) => {
                 let ech_accepted = tls_stream.ssl().ech_accepted();
