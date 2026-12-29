@@ -69,11 +69,12 @@ impl Mieru {
             .dial(&self.server, self.port, meta.is_internal())
             .await?;
         let mut conn = Conn::new(stream, Codec::client(&self.account)?);
-        let mut request = vec![5, cmd, 0];
+        let mut request = Vec::with_capacity(22);
+        request.extend([5, cmd, 0]);
         if !meta.host.is_empty() {
             request.extend(encode_address(&meta.host, meta.dst_port)?);
         } else if let Some(ip) = meta.dst_ip {
-            request.extend(encode_address(&ip.to_string(), meta.dst_port)?);
+            put_socket(&mut request, SocketAddr::new(ip, meta.dst_port));
         } else if cmd == 3 {
             request.extend([1, 0, 0, 0, 0, 0, 0]);
         } else {
@@ -127,14 +128,28 @@ impl ProxyAdapter for Mieru {
         ))
     }
 }
+fn put_socket(out: &mut Vec<u8>, addr: SocketAddr) {
+    match addr {
+        SocketAddr::V4(v4) => {
+            out.push(1);
+            out.extend(v4.ip().octets());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(4);
+            out.extend(v6.ip().octets());
+        }
+    }
+    out.extend(addr.port().to_be_bytes());
+}
+
 pub fn packet(addr: SocketAddr, data: &[u8]) -> io::Result<Vec<u8>> {
-    let address = encode_address(&addr.ip().to_string(), addr.port())?;
-    let n = u16::try_from(address.len() + 3 + data.len()).map_err(|_| invalid())?;
+    let header = if addr.is_ipv4() { 10 } else { 22 };
+    let n = u16::try_from(header + data.len()).map_err(|_| invalid())?;
     let mut out = Vec::with_capacity(usize::from(n) + 4);
     out.push(0);
     out.extend(n.to_be_bytes());
     out.extend([0, 0, 0]);
-    out.extend(address);
+    put_socket(&mut out, addr);
     out.extend_from_slice(data);
     out.push(255);
     Ok(out)
@@ -163,6 +178,30 @@ pub async fn read_packet<R: AsyncRead + Unpin>(
         }
         if read.read_buf(buf).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn packet_socket_headers_and_length_bounds() {
+        for addr in ["127.0.0.1:1234", "[2001:db8::2]:5353"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            let expected = encode_address(&addr.ip().to_string(), addr.port()).unwrap();
+            let max = usize::from(u16::MAX) - 3 - expected.len();
+            let mut buf = BytesMut::new();
+            for size in [0, 64, max] {
+                let data = vec![0x42; size];
+                let bytes = packet(addr, &data).unwrap();
+                let mut stream = bytes.as_slice();
+                let frame = read_packet(&mut stream, &mut buf).await.unwrap();
+                assert_eq!(frame[..expected.len()], expected);
+                assert_eq!(frame[expected.len()..], data);
+            }
+            assert!(packet(addr, &vec![0; max + 1]).is_err());
         }
     }
 }

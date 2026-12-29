@@ -634,7 +634,7 @@ impl BoringInner {
         // behaviour.
         //
         // `BoringTlsStream` adds XTLS-Vision's raw switch (issue #495).
-        self.connect_typed(inner)
+        self.connect_typed(super::ReadAhead::new(inner))
             .await
             .map(|s| Box::new(BoringTlsStream::new(s)) as Box<dyn Stream>)
             .map_err(ConnectTypedError::into_transport)

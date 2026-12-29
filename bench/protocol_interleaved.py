@@ -5,6 +5,7 @@ Build rill-bench's throughput_interleaved example first. Run from repo root.
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -12,7 +13,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from named_inbound_interop import IP, UUID, port, run, identity
+from named_inbound_interop import IP, UUID, port, run_process, identity
 
 
 PROTOCOLS = ("ss", "trojan", "vless", "vmess", "anytls", "snell", "socks5", "http",
@@ -20,7 +21,7 @@ PROTOCOLS = ("ss", "trojan", "vless", "vmess", "anytls", "snell", "socks5", "htt
 
 
 @contextmanager
-def endpoints(args, root, *, udp=False):
+def endpoints(args, root, *, udp=False, pids=None):
     protocol, _, role = args.path.partition("-")
     quic = protocol in ("tuic", "hysteria2", "shadowquic")
     listener_type = {"ss": "shadowsocks", "socks5": "socks"}.get(protocol, protocol)
@@ -87,8 +88,17 @@ def endpoints(args, root, *, udp=False):
             path = home / "config.yaml"
             path.write_text(json.dumps({"log-level": "error", **config}))
             options = ["-d", home] if binary == args.mihomo else []
-            prefix = ["env", f"TOKIO_WORKER_THREADS={workers}"] if workers else []
-            processes.enter_context(run([*prefix, binary, *options, "-f", path], ready))
+            # Only the first process can open a shared logbook. Give each
+            # rill its own directory so both builds pay the same startup cost
+            # and the benchmark never writes to the user's logbook.
+            env = os.environ.copy()
+            if binary != args.mihomo:
+                env['XDG_CONFIG_HOME'] = str(home.resolve())
+            if workers:
+                env['TOKIO_WORKER_THREADS'] = str(workers)
+            process = processes.enter_context(run_process([binary, *options, "-f", path], ready, env=env))
+            if pids is not None:
+                pids[name] = process.pid
 
         addresses = []
         variants = [(args.rill, None), (args.mihomo, None)]
@@ -162,7 +172,7 @@ if __name__ == "__main__":
     extra = parser.add_mutually_exclusive_group()
     extra.add_argument("--baseline", help="include an earlier rill binary as the third variant")
     extra.add_argument("--compare-workers", type=int,
-                        help="also run rill with this number of Tokio workers (POSIX env)")
+                        help="also run rill with this number of Tokio workers")
     parser.add_argument("--output", type=Path, required=True)
     options = parser.parse_args()
     if options.rounds <= 0 or options.rounds % 2:

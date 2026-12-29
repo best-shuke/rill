@@ -20,6 +20,9 @@ refactor/cleanup-2026-05 work (M1 + M2).
 | [protocol-matrix-2026-12.md](protocol-matrix-2026-12.md) | Apple M4, macOS 15.6. Interleaved TCP throughput over 15 protocols, worker counts and UDP echo latency against mihomo v1.19.36. |
 | [protocol-tuning-2026-12.md](protocol-tuning-2026-12.md) | ShadowQUIC and Sudoku before and after tuning, paired against mihomo v1.19.36, with a repeat of the TCP and UDP matrix. |
 | [protocol-outbound-2026-12.md](protocol-outbound-2026-12.md) | AnyTLS and TrustTunnel outbound tuning, twelve-round comparison against the previous build and mihomo v1.19.36, single-hop control and TCP/UDP results. |
+| [protocol-relay-2026-12.md](protocol-relay-2026-12.md) | TLS read-ahead and macOS relay batching, with [read-ahead alone](protocol-tls-2026-12.md), paired TCP and UDP results, system calls and memory measurements. |
+| [protocol-small-2026-12.md](protocol-small-2026-12.md) | Mieru first-echo and established-stream latency, TCP throughput, UDP round trips and idle memory on macOS. |
+| [protocol-guard-2026-12.md](protocol-guard-2026-12.md) | QUIC stream reclamation, Mieru bulk transfers and a three-way check for lost throughput leads on macOS. |
 | [macos-mihomo-2026-10.md](macos-mihomo-2026-10.md) | Apple M4/macOS 15.6 vs mihomo v1.19.33: interleaved DIRECT and six outbound comparisons, macOS copy/record-I/O, inline VMess, lazy parallel SS, Trojan coalescing, CPU/RSS/latency/DNS, privileged TUN at MTU 1500/9000; remaining small-message, VLESS and concurrent-VMess deficits |
 | [hardware.md](hardware.md) | Reference bench host spec |
 | [methodology.md](methodology.md) | Measurement methodology and workload definitions |

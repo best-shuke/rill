@@ -490,12 +490,23 @@ fn lazy_match_zero_alloc_with_dead_target_skips() {
 /// transition, which now uses worker scratch rather than an owned upgrade.
 #[test]
 fn relay_setup_and_steady_copy_zero_alloc() {
+    check_relay_allocations(&[0; 1024]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bulk_record_batching_zero_alloc() {
+    check_relay_allocations(&[0; 16 * 1024]);
+}
+
+fn check_relay_allocations(chunk: &'static [u8]) {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     struct Stream {
+        chunk: &'static [u8],
         remaining: usize,
     }
     impl AsyncRead for Stream {
@@ -507,8 +518,8 @@ fn relay_setup_and_steady_copy_zero_alloc() {
             if self.remaining == usize::MAX {
                 return Poll::Pending;
             }
-            let n = self.remaining.min(1024).min(buf.remaining());
-            buf.put_slice(&[0; 1024][..n]);
+            let n = self.remaining.min(self.chunk.len()).min(buf.remaining());
+            buf.put_slice(&self.chunk[..n]);
             self.remaining -= n;
             Poll::Ready(Ok(()))
         }
@@ -536,15 +547,19 @@ fn relay_setup_and_steady_copy_zero_alloc() {
     let _entered = runtime.enter();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut idle_a = Stream {
+        chunk,
         remaining: usize::MAX,
     };
     let mut idle_b = Stream {
+        chunk,
         remaining: usize::MAX,
     };
     let mut a = Stream {
+        chunk,
         remaining: 10_000 * 1024,
     };
     let mut b = Stream {
+        chunk,
         remaining: 10_000 * 1024,
     };
     reset_counts();
@@ -580,7 +595,10 @@ fn relay_setup_and_steady_copy_zero_alloc() {
     }
     let (allocs, _) = snapshot();
     assert_eq!(bytes, (10_000 * 1024, 10_000 * 1024));
-    println!("HP-1 relay: {allocs} allocations across setup, idle poll and 20,000 chunks");
+    println!(
+        "HP-1 relay: {allocs} allocations across setup, idle poll and copy with {}-byte reads",
+        chunk.len()
+    );
     if !under_coverage_instrumentation() {
         assert_eq!(allocs, 0, "relay setup/idle/steady copy allocated");
     }

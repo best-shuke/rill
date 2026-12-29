@@ -337,6 +337,7 @@ impl Listener {
                         registry.serve(stream, peer.ip()).await
                     }
                 } else if let Some(tls) = &listener.tls {
+                    let stream = rill_transport::tls::ReadAhead::new(stream);
                     match timeout(DEFAULT_HANDSHAKE_TIMEOUT, tokio_boring::accept(tls, stream))
                         .await
                     {
@@ -349,7 +350,10 @@ impl Listener {
                         Ok(Ok(stream)) if matches!(listener.handler, Handler::AnyTls(_)) => {
                             listener.anytls(stream, peer).await
                         }
-                        Ok(Ok(stream)) => listener.serve(stream, peer, |_| None).await,
+                        Ok(Ok(mut stream)) => {
+                            stream.get_mut().set_enabled(true);
+                            listener.serve(stream, peer, |_| None).await
+                        }
                         _ => return,
                     }
                 } else if let Handler::Mieru(server) = &listener.handler {

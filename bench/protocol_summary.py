@@ -37,7 +37,7 @@ def gap_table(results, udp, rounds):
     print(f'{len(gaps)} slower medians, {consistent} behind in every round')
 
 
-def three_way(rows, rounds, variant):
+def three_way(rows, rounds, variant, check_leads=False):
     """Accept a subset of TCP paths, each with every ordering equally represented."""
     kernels = (*KERNELS, variant)
     orders = list(permutations(kernels))
@@ -45,6 +45,8 @@ def three_way(rows, rounds, variant):
         raise ValueError('expected a positive multiple of six rounds')
     expected = [(r, k) for r in range(rounds) for k in orders[r % len(orders)]]
     reference, candidate = ('before', 'rill') if variant == 'before' else ('rill', variant)
+    lost = []
+    leads = 0
     print(f'| path | workload | {reference} | {candidate} | mihomo | '
           f'vs {reference} | vs mihomo | wins vs mihomo |')
     print('|---|---|---:|---:|---:|---:|---:|---:|')
@@ -59,15 +61,63 @@ def three_way(rows, rounds, variant):
                          for row in samples if row['binary'] == k] for k in kernels}
             a, b, old = (median(rates[k]) for k in (candidate, 'mihomo', reference))
             wins = sum(x > y for x, y in zip(rates[candidate], rates['mihomo']))
+            # Use the same peer in the same run, before display rounding.
+            if old > b:
+                leads += 1
+                if a <= b:
+                    lost.append(f'{name} {key[:-2]} ({old / b - 1:+.2%} to {a / b - 1:+.2%})')
             print(f'| {name} | {key[:-2]} | {old:.3f} | {a:.3f} | {b:.3f} | '
                   f'{a / old - 1:+.1%} | {a / b - 1:+.1%} | {wins}/{rounds} |')
+    if check_leads:
+        if lost:
+            raise SystemExit('Lost throughput leads over mihomo\n' + '\n'.join(lost))
+        print(f'Retained all {leads} previous throughput leads over mihomo')
 
 
-def summary(path, gaps=False, variant=None):
+def latency_table(rows):
+    """Validate the six permutations from protocol_taskinfo --sizes."""
+    kernels = (*KERNELS, 'before')
+    order = [(i, k) for i, seq in enumerate(permutations(kernels)) for k in seq]
+    counts = {int(row['count']) for row in rows}
+    if len(counts) != 1 or min(counts) <= 0:
+        raise ValueError('inconsistent sample counts')
+    groups = {}
+    for row in rows:
+        key = row['mode'], row['path'], int(row['size'])
+        mode, name, size = key
+        if (mode not in ('warm', 'fresh') or not 1 <= size <= 16384
+                or (name != 'direct' and name not in TCP_PATHS)):
+            raise ValueError(f'invalid latency path {key}')
+        if not positive(row['p50_ns']) <= positive(row['p95_ns']) <= positive(row['p99_ns']):
+            raise ValueError(f'invalid latency percentiles for {key}')
+        groups.setdefault(key, []).append(row)
+
+    print('| mode | path | bytes | metric | before µs | rill µs | mihomo µs | vs before | vs mihomo |')
+    print('|---|---|---:|---|---:|---:|---:|---:|---:|')
+    for (mode, name, size), samples in groups.items():
+        if [(int(r['round']), r['binary']) for r in samples] != order:
+            raise ValueError(f'{name} has missing, duplicate or out-of-order samples')
+        for metric in ('p50', 'p95', 'p99'):
+            current, peer, old = [
+                median(float(r[metric + '_ns']) for r in samples if r['binary'] == k) / 1000
+                for k in kernels
+            ]
+            print(f'| {mode} | {name} | {size} | {metric} | {old:.2f} | {current:.2f} | '
+                  f'{peer:.2f} | {current / old - 1:+.1%} | {current / peer - 1:+.1%} |')
+
+
+def summary(path, gaps=False, variant=None, check_leads=False):
     with path.open(newline='') as file:
         rows = list(csv.DictReader(file))
     if not rows:
         raise ValueError('empty results')
+    if check_leads and (variant != 'before' or 'p50_ns' in rows[0]):
+        raise ValueError('--check-leads requires --baseline with TCP throughput samples')
+    if 'p50_ns' in rows[0]:
+        if gaps or variant not in (None, 'before'):
+            raise ValueError('latency samples require a three-way baseline comparison')
+        latency_table(rows)
+        return
     udp = 'payload_bytes' in rows[0]
     names = UDP_PATHS if udp else TCP_PATHS
     sizes = SIZES if udp else (None,)
@@ -75,7 +125,7 @@ def summary(path, gaps=False, variant=None):
     if variant:
         if udp:
             raise ValueError('three-way comparisons require TCP timings')
-        three_way(rows, rounds, variant)
+        three_way(rows, rounds, variant, check_leads)
         return
     if rounds % 2 or len(rows) != rounds * len(names) * len(sizes) * 2:
         raise ValueError('incomplete or unbalanced rounds')
@@ -134,9 +184,11 @@ if __name__ == '__main__':
     mode.add_argument('--baseline', action='store_const', const='before', dest='variant',
                       help='read three-way TCP timings including the earlier rill binary')
     mode.add_argument('--compare-workers', type=int, help='compare a worker count to both defaults')
+    parser.add_argument('--check-leads', action='store_true',
+                        help='fail if a TCP median previously ahead of mihomo loses its lead')
     args = parser.parse_args()
     if args.compare_workers is not None:
         if args.compare_workers < 1:
             parser.error('expected a positive worker count')
         args.variant = f'rill-workers-{args.compare_workers}'
-    summary(args.csv_file, args.gaps, args.variant)
+    summary(args.csv_file, args.gaps, args.variant, args.check_leads)

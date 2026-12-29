@@ -100,6 +100,12 @@ enum Cycle {
 struct HalfCopy {
     spill: Option<Box<[u8]>>,
     read_done: bool,
+    // A later read in a batch can fail after we have accepted earlier
+    // bytes. Report that error only after those bytes have drained.
+    #[cfg(target_os = "macos")]
+    read_error: Option<io::Error>,
+    #[cfg(target_os = "macos")]
+    batch_reads: bool,
     pos: usize,
     cap: usize,
     amt: u64,
@@ -126,6 +132,10 @@ impl HalfCopy {
         Self {
             spill: None,
             read_done: false,
+            #[cfg(target_os = "macos")]
+            read_error: None,
+            #[cfg(target_os = "macos")]
+            batch_reads: true,
             pos: 0,
             cap: 0,
             amt: 0,
@@ -320,6 +330,36 @@ impl HalfCopy {
                 }
             }
             self.cap = rb.filled().len();
+            // A TLS reader returns at most one 16 KiB record per call.
+            // Combine immediately available records into a single write.
+            // The scratch slice already enforces the direction's share of
+            // the byte budget. Never wait for another record or batch
+            // interactive reads, even on a long-lived connection.
+            #[cfg(target_os = "macos")]
+            if self.batch_reads {
+                const MIN_CHUNK: usize = 8 * 1024;
+                const MAX_CHUNK: usize = 32 * 1024;
+                const MAX_READS: usize = 4;
+                let mut last = self.cap;
+                for _ in 1..MAX_READS {
+                    if !(MIN_CHUNK..=MAX_CHUNK).contains(&last) || limit - self.cap < last {
+                        break;
+                    }
+                    let mut tail = ReadBuf::new(&mut buf[self.cap..limit]);
+                    match reader.as_mut().poll_read(cx, &mut tail) {
+                        Poll::Ready(Ok(())) => {
+                            last = tail.filled().len();
+                            self.cap += last;
+                            self.read_done = last == 0;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.read_error = Some(e);
+                            break;
+                        }
+                        Poll::Pending => break,
+                    }
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         let cycle_start = self.amt;
@@ -344,6 +384,10 @@ impl HalfCopy {
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Pending => return Ok(Cycle::Pending),
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(e) = self.read_error.take() {
+            return Err(e);
         }
         if self.read_done {
             return shutdown(cx, writer);
@@ -410,8 +454,36 @@ pub async fn copy_bidirectional_tracked<A, B, FA, FB>(
     b: &mut B,
     a_tcp: TcpAccess<A>,
     b_tcp: TcpAccess<B>,
+    on_a_to_b: FA,
+    on_b_to_a: FB,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    FA: FnMut(u64),
+    FB: FnMut(u64),
+{
+    copy_with_read_policy(
+        a,
+        b,
+        a_tcp,
+        b_tcp,
+        on_a_to_b,
+        on_b_to_a,
+        #[cfg(target_os = "macos")]
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn copy_with_read_policy<A, B, FA, FB>(
+    a: &mut A,
+    b: &mut B,
+    a_tcp: TcpAccess<A>,
+    b_tcp: TcpAccess<B>,
     mut on_a_to_b: FA,
     mut on_b_to_a: FB,
+    #[cfg(target_os = "macos")] batch_reads: bool,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -421,6 +493,11 @@ where
 {
     let mut a_to_b = HalfCopy::new();
     let mut b_to_a = HalfCopy::new();
+    #[cfg(target_os = "macos")]
+    {
+        a_to_b.batch_reads = batch_reads;
+        b_to_a.batch_reads = batch_reads;
+    }
     let mut allow_splice = true;
     let mut a_done = false;
     let mut b_done = false;
@@ -831,6 +908,108 @@ mod scratch_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(target_os = "macos")]
+    struct Records {
+        left: u8,
+        end: Poll<io::Result<()>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl AsyncRead for Records {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.left == 0 {
+                return std::mem::replace(&mut self.end, Poll::Pending);
+            }
+            dst.put_slice(&[self.left; 16 * 1024]);
+            self.left -= 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_records_are_bounded_and_pending_does_not_hold_data() {
+        let mut src = Records {
+            left: 6,
+            end: Poll::Pending,
+        };
+        let mut dst = Vec::new();
+        let mut half = HalfCopy::new();
+        half.amt = RELAY_BULK_UPGRADE_BYTES;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for (batch, remaining, expected) in [(false, 5, 1), (true, 1, 5), (true, 0, 6)] {
+            half.batch_reads = batch;
+            let result = half
+                .poll_cycle(
+                    &mut cx,
+                    Pin::new(&mut src),
+                    Pin::new(&mut dst),
+                    (|_| None, |_| None),
+                    &mut false,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert!(matches!(result, Cycle::Progress));
+            assert_eq!(src.left, remaining);
+            assert_eq!(dst.len(), expected * 16 * 1024);
+            assert!(half.spill.is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn drain_batched_records_before_eof_or_error_under_backpressure() {
+        for fail in [false, true] {
+            let mut src = Records {
+                left: 2,
+                end: Poll::Ready(if fail {
+                    Err(io::ErrorKind::ConnectionReset.into())
+                } else {
+                    Ok(())
+                }),
+            };
+            let (mut dst, mut peer) = tokio::io::duplex(1024);
+            let mut half = HalfCopy::new();
+            half.amt = RELAY_BULK_UPGRADE_BYTES;
+            let mut delivered = 0;
+            let copy = poll_fn(|cx| {
+                match half.poll_cycle(
+                    cx,
+                    Pin::new(&mut src),
+                    Pin::new(&mut dst),
+                    (|_| None, |_| None),
+                    &mut false,
+                    &mut |n| delivered += n,
+                ) {
+                    Ok(Cycle::Pending) => Poll::Pending,
+                    Ok(Cycle::Done) => Poll::Ready(Ok(())),
+                    Ok(Cycle::Progress) => {
+                        panic!("expected both records and the terminal read in one batch")
+                    }
+                    Err(e) => Poll::Ready(Err(e.kind())),
+                }
+            });
+            let mut data = vec![0; 32 * 1024];
+            let (result, read) = tokio::join!(copy, peer.read_exact(&mut data));
+            read.unwrap();
+            assert_eq!(
+                result,
+                if fail {
+                    Err(io::ErrorKind::ConnectionReset)
+                } else {
+                    Ok(())
+                }
+            );
+            assert_eq!(delivered, 32 * 1024);
+            assert_eq!(&data[..16 * 1024], &[2; 16 * 1024]);
+            assert_eq!(&data[16 * 1024..], &[1; 16 * 1024]);
+        }
+    }
+
     #[tokio::test]
     async fn idle_and_immediate_writes_need_no_owned_buffer() {
         let (mut client, mut src) = tokio::io::duplex(64);
@@ -967,7 +1146,7 @@ mod scratch_tests {
                 Poll::Ready(Ok(()))
             }
         }
-        for read_cap in [usize::MAX, 4096] {
+        for read_cap in [usize::MAX, 4096, 8192, 16384, 32768] {
             let mut a = Endless(read_cap);
             let mut b = Endless(read_cap);
             let up = std::cell::Cell::new(0);

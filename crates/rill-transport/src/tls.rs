@@ -53,6 +53,8 @@ use crate::{Result, Stream, Transport, TransportError};
 pub(crate) mod boring_backend;
 pub(crate) mod boring_stream;
 pub mod distrust;
+mod read_ahead;
+pub use read_ahead::ReadAhead;
 
 type HandshakeObserver = fn(std::time::Duration, bool);
 static OBSERVER: std::sync::OnceLock<HandshakeObserver> = std::sync::OnceLock::new();
@@ -367,7 +369,7 @@ impl TlsLayer {
             TlsBackend::Reality(r) => Ok((r.connect(inner).await?, None)),
             TlsBackend::Boring(lazy) => {
                 let tls = lazy
-                    .connect_typed(inner)
+                    .connect_typed(ReadAhead::new(inner))
                     .await
                     .map_err(ConnectTypedError::into_transport)?;
                 let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);

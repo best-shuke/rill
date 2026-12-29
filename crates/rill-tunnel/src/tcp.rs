@@ -1,4 +1,4 @@
-use crate::relay::{copy_bidirectional_tracked, TcpAccess};
+use crate::relay::{copy_with_read_policy, TcpAccess};
 use crate::statistics::Statistics;
 use crate::tunnel::{ResolvedTarget, TunnelInner};
 use rill_common::conn_note;
@@ -488,7 +488,11 @@ async fn route_inbound_tcp_scoped<C>(
                             .record_upload(&up, prefix.len() as rill_common::atomic::Int);
                     }
                     let mut first = true;
-                    match copy_bidirectional_tracked(
+                    // Sudoku decodes four clues per byte. Deliver each chunk
+                    // promptly so decoding and the peer's next write overlap.
+                    #[cfg(target_os = "macos")]
+                    let batch_reads = metadata.conn_type != rill_common::ConnType::Sudoku;
+                    match copy_with_read_policy(
                         conn,
                         &mut remote,
                         tcp,
@@ -507,6 +511,8 @@ async fn route_inbound_tcp_scoped<C>(
                                 .stats
                                 .record_download(&dn, n as rill_common::atomic::Int);
                         },
+                        #[cfg(target_os = "macos")]
+                        batch_reads,
                     )
                     .await
                     {

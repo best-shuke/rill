@@ -187,18 +187,38 @@ impl Endpoint {
         // tail always has room for the largest UDP packet, so recv_buf_from
         // cannot silently truncate the next packet at a slab boundary.
         let mut buf = BytesMut::with_capacity(128 * 1024);
+        let mut burst = 0;
         loop {
             buf.clear();
             if buf.capacity() < 65535 {
                 buf.reserve(128 * 1024);
             }
-            let (n, from) = tokio::select! {
-                res = socket.recv_buf_from(&mut buf) => res?,
-                _ = sweep.tick() => {
-                    peers.retain(|_, tx| !tx.is_closed());
+            // One stream write can arrive as several UDP datagrams. Drain
+            // ready packets without polling a timer per datagram. Match the
+            // pump's receive budget and let it run before its queue fills.
+            if burst == 32 {
+                burst = 0;
+                tokio::task::yield_now().await;
+            }
+            if burst == 0 {
+                tokio::select! {
+                    biased;
+                    _ = sweep.tick() => {
+                        peers.retain(|_, tx| !tx.is_closed());
+                        continue;
+                    }
+                    res = socket.readable() => res?,
+                }
+            }
+            let (n, from) = match socket.try_recv_buf_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    burst = 0;
                     continue;
                 }
+                Err(e) => return Err(e),
             };
+            burst += 1;
             let mut packet = buf.split();
             if let Some(obfs) = &self.obfs {
                 let Some(body) = obfs.decode(&mut packet) else {
@@ -484,9 +504,15 @@ async fn pump(
         BytesMut::zeroed(65535)
     };
     let mut established = false;
+    let mut defer_send = false;
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     loop {
-        for index in 0..64 {
+        // On short request/response streams let the reader run first so
+        // quiche can include its ACK in the reply. A write or the very next
+        // receive resumes sending, even if that receive is also short.
+        let deferred = std::mem::take(&mut defer_send);
+        let send_budget = if deferred { 0 } else { 64 };
+        for index in 0..send_budget {
             let res = core.state.lock().conn.send(&mut out);
             let n = match res {
                 Ok((n, _)) => n,
@@ -530,6 +556,10 @@ async fn pump(
                 writers,
                 ..
             } = &mut *s;
+            if *closed && deferred {
+                // Give a concurrent close a chance to send CONNECTION_CLOSE.
+                continue;
+            }
             if *closed || conn.is_closed() || conn.is_draining() {
                 return Ok(());
             }
@@ -537,24 +567,24 @@ async fn pump(
                 established = true;
                 core.handshake.notify_one();
             }
-            if events.is_some()
-                && (conn.dgram_recv_queue_len() > 0
-                    || conn
-                        .readable()
-                        .any(|id| (id & 1 == 0) == input.is_some() && !known.contains(&id)))
-            {
-                if let Some(w) = events.take() {
-                    w.wake();
+            // Iterate quiche's ready list once. Looking up every parked
+            // stream on every datagram makes one active stream pay for all
+            // idle siblings. FIN-only records and resets are readable too.
+            if events.is_some() || !readers.is_empty() {
+                let mut incoming = conn.dgram_recv_queue_len() > 0;
+                for id in conn.readable() {
+                    if let Some(w) = readers.remove(&id) {
+                        w.wake();
+                    } else if (id & 1 == 0) == input.is_some() && !known.contains(&id) {
+                        incoming = true;
+                    }
+                }
+                if incoming {
+                    if let Some(w) = events.take() {
+                        w.wake();
+                    }
                 }
             }
-            readers.retain(|id, w| {
-                if conn.stream_readable(*id) || conn.stream_finished(*id) {
-                    w.wake_by_ref();
-                    false
-                } else {
-                    true
-                }
-            });
             writers.retain(|id, w| {
                 if matches!(
                     conn.stream_writable(*id, 1),
@@ -568,9 +598,18 @@ async fn pump(
             });
             conn.timeout().unwrap_or(Duration::from_secs(30))
         };
+        let wait = if deferred {
+            delay.min(Duration::from_millis(1))
+        } else {
+            delay
+        };
         tokio::select! {
             _ = core.send.notified() => (),
-            _ = tokio::time::sleep(delay) => core.state.lock().conn.on_timeout(),
+            _ = tokio::time::sleep(wait) => {
+                if wait == delay {
+                    core.state.lock().conn.on_timeout();
+                }
+            }
             _ = ping.tick(), if established && input.is_none() => {
                 let _ = core.state.lock().conn.send_ack_eliciting();
             }
@@ -585,8 +624,10 @@ async fn pump(
                 // Drain a bounded burst before generating ACKs and waking
                 // readers. Do not hold the connection lock across an await.
                 let mut n = data?;
+                let mut packets = 0;
                 let mut state = core.state.lock();
                 for index in 0..32 {
+                    packets += 1;
                     let packet = if let (None, Some(o)) = (&input, obfs) {
                         o.decode(&mut receive[..n])
                     } else {
@@ -607,6 +648,19 @@ async fn pump(
                             Err(e) => return Err(e),
                         }
                     }
+                }
+                // The last processed server datagram is a slice of the
+                // shared receive slab. Do not pin it on an idle session.
+                if input.is_some() {
+                    receive = BytesMut::new();
+                    defer_send = !deferred
+                        && established
+                        && packets <= 3
+                        && !state.readers.is_empty()
+                        && state.writers.is_empty()
+                        && state.conn.is_readable()
+                        && state.conn.dgram_recv_queue_len() == 0
+                        && state.conn.dgram_send_queue_len() == 0;
                 }
             }
         }
@@ -636,12 +690,27 @@ impl Stream {
             return Poll::Ready(Err(closed()));
         }
         match state.conn.stream_send(self.id, data, fin) {
+            // quiche also returns Done for a stream already collected after
+            // STOP_SENDING + FIN. Parking it would wake the relay on every
+            // packet until the half-close timer expires. Only a live stream
+            // can regain send capacity. StreamLimit, in contrast, can refer
+            // to a locally opened stream that does not exist yet.
+            Err(quiche::Error::Done)
+                if matches!(
+                    state.conn.stream_capacity(self.id),
+                    Err(quiche::Error::InvalidStreamState(_))
+                ) =>
+            {
+                state.writers.remove(&self.id);
+                Poll::Ready(Err(closed()))
+            }
             Err(quiche::Error::Done | quiche::Error::StreamLimit) => {
                 state.writers.insert(self.id, cx.waker().clone());
                 Poll::Pending
             }
             Err(e) => Poll::Ready(Err(io::Error::other(e))),
             Ok(n) => {
+                drop(state);
                 core.send.notify_one();
                 Poll::Ready(Ok(n))
             }
@@ -719,3 +788,126 @@ impl Drop for Stream {
     }
 }
 impl rill_common::ProxyConn for Stream {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn pair() -> (
+        Arc<Session>,
+        Arc<Session>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let alpn = vec!["h3".to_owned()];
+        let endpoint = Endpoint::new(
+            &key.cert.pem(),
+            &key.key_pair.serialize_pem(),
+            alpn.clone(),
+            Arc::from([]),
+            "",
+        )
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let listener = tokio::spawn(async move {
+            endpoint
+                .listen(socket, 1, |session| tx.try_send(session).unwrap())
+                .await
+        });
+        let client = connect(addr, "localhost", true, "", &alpn, Arc::from([]), "")
+            .await
+            .unwrap();
+        let server = rx.recv().await.unwrap();
+        server.established().await.unwrap();
+        (client, server, listener)
+    }
+
+    #[tokio::test]
+    async fn collected_stream_cannot_park_a_writer() {
+        timeout(Duration::from_secs(5), async {
+            let (client, server, listener) = pair().await;
+            let mut request = client.open(false).unwrap();
+            request.write_all(b"x").await.unwrap();
+            let Event::Stream(mut peer) = server.event().await.unwrap() else {
+                panic!("expected a stream")
+            };
+            assert_eq!(peer.read_u8().await.unwrap(), b'x');
+            peer.write_all(b"y").await.unwrap();
+            assert_eq!(request.read_u8().await.unwrap(), b'y');
+            // Drop sends STOP_SENDING and FIN together, as a proxy closing
+            // both halves after the last response would do.
+            drop(request);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            while !matches!(
+                server.core.state.lock().conn.stream_capacity(peer.id),
+                Err(quiche::Error::InvalidStreamState(_))
+            ) {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(
+                futures::poll!(std::pin::pin!(peer.write(b"late"))),
+                Poll::Ready(Err(_))
+            ));
+            assert!(futures::poll!(std::pin::pin!(peer.shutdown())).is_ready());
+            assert!(server.core.state.lock().writers.is_empty());
+            listener.abort();
+        })
+        .await
+        .expect("stream reclamation timed out");
+    }
+
+    #[tokio::test]
+    async fn parked_readers_receive_data_fin_reset_and_connection_close() {
+        timeout(Duration::from_secs(10), async {
+            let (client, server, listener) = pair().await;
+            let mut streams = Vec::new();
+            for i in 0..48u8 {
+                let mut stream = client.open(false).unwrap();
+                stream.write_all(&[i]).await.unwrap();
+                let Event::Stream(mut peer) = server.event().await.unwrap() else {
+                    panic!("expected a stream")
+                };
+                assert_eq!(peer.read_u8().await.unwrap(), i);
+                let reader = tokio::spawn(async move {
+                    let mut data = [0; 1];
+                    peer.read(&mut data).await.map(|n| (n, data[0]))
+                });
+                streams.push((stream, reader));
+            }
+            while server.core.state.lock().readers.len() != streams.len() {
+                tokio::task::yield_now().await;
+            }
+            let (mut stream, ready) = streams.swap_remove(23);
+            stream.write_all(b"x").await.unwrap();
+            assert_eq!(ready.await.unwrap().unwrap(), (1, b'x'));
+            let (mut stream, finished) = streams.swap_remove(4);
+            stream.shutdown().await.unwrap();
+            assert_eq!(finished.await.unwrap().unwrap().0, 0);
+            let (stream, reset) = streams.swap_remove(12);
+            client
+                .core
+                .state
+                .lock()
+                .conn
+                .stream_shutdown(stream.id, Shutdown::Write, 42)
+                .unwrap();
+            client.core.send.notify_one();
+            assert!(reset.await.unwrap().is_err());
+            assert!(streams.iter().all(|(_, task)| !task.is_finished()));
+            client.send_packet(b"ping").unwrap();
+            assert!(
+                matches!(server.event().await.unwrap(), Event::Packet(data) if data == b"ping")
+            );
+            server.close();
+            for (_, task) in streams {
+                assert!(task.await.unwrap().is_err());
+            }
+            listener.abort();
+        })
+        .await
+        .expect("QUIC reader failed to wake");
+    }
+}

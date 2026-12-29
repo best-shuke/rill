@@ -1,0 +1,17 @@
+path,round,binary,rss16_kib,footprint16_kib,rss256_kib,footprint256_kib
+vless-out,0,rill,19264,10416,22736,13888
+vless-out,0,before,17920,9040,21984,13120
+vless-out,1,before,17968,9120,22336,13504
+vless-out,1,rill,17920,9040,22224,13376
+vless-out,2,rill,18000,9136,22224,13376
+vless-out,2,before,18000,9168,22176,13360
+vless-out,3,before,17776,8928,22160,13328
+vless-out,3,rill,17952,9088,21248,12400
+vless-in,0,rill,16800,8016,20416,11648
+vless-in,0,before,16896,8192,20512,11840
+vless-in,1,before,17088,8368,20352,11632
+vless-in,1,rill,16992,8192,20608,11840
+vless-in,2,rill,17088,8304,19376,10592
+vless-in,2,before,16976,8240,20480,11776
+vless-in,3,before,17072,8336,20256,11536
+vless-in,3,rill,17072,8288,20592,11824

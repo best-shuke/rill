@@ -1,7 +1,9 @@
 """Exercise named rill listeners using a real mihomo SOCKS client on loopback."""
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 import json
+import os
 from pathlib import Path
 import select
 import socket
@@ -29,7 +31,13 @@ def port():
 
 @contextmanager
 def run(args, ready):
-    proc = subprocess.Popen(args)
+    with run_process(args, ready):
+        yield
+
+
+@contextmanager
+def run_process(args, ready, *, env=None):
+    proc = subprocess.Popen(args, env=env)
     try:
         for _ in range(100):
             if proc.poll() is not None:
@@ -41,7 +49,7 @@ def run(args, ready):
                 time.sleep(.05)
         else:
             raise TimeoutError(f'{args[0]} did not start')
-        yield
+        yield proc
     finally:
         proc.terminate()
         try:
@@ -86,6 +94,36 @@ def denied(client, tcp):
         except (ConnectionResetError, BrokenPipeError):
             pass
     assert not select.select([tcp], [], [], 0)[0], 'unauthenticated connection reached echo server'
+
+
+def concurrent_echo(mixed, tcp):
+    """Check independent sessions on the same account across record boundaries."""
+    remote = tcp.getsockname()[1]
+    size = 2 * 32768 + 1
+
+    def client():
+        payload = os.urandom(size)
+        with connect(mixed, 1, remote)[0] as conn:
+            conn.sendall(payload[:7])
+            conn.sendall(payload[7:])
+            if read(conn, size) != payload[::-1]:
+                raise ValueError('session returned unexpected data')
+            conn.sendall(b'!')
+            if read(conn, 1) != b'?':
+                raise ValueError('missing session acknowledgement')
+
+    # Keep peers open until the clients verify their final reply. Closing
+    # either side early can cause the other kernel to tear down both halves.
+    with ExitStack() as peers, ThreadPoolExecutor(max_workers=8) as pool:
+        clients = [pool.submit(client) for _ in range(8)]
+        for _ in clients:
+            peer = peers.enter_context(tcp.accept()[0])
+            peer.sendall(read(peer, size)[::-1])
+            if read(peer, 1) != b'!':
+                raise ValueError('missing session acknowledgement')
+            peer.sendall(b'?')
+        for result in clients:
+            result.result()
 
 
 def tcp_echo(client, tcp):

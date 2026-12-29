@@ -15,8 +15,8 @@
 //!   `SSL_read` also returns plaintext from one record at most, and only
 //!   opens a new record once the previous one is drained.  So once the
 //!   caller has consumed the peer's last TLS record, every byte after it
-//!   is still in the transport.  Plaintext BoringSSL decrypted but the
-//!   caller has not read yet (`SSL_pending`) is drained before raw reads.
+//!   is still in the transport (including its read-ahead buffer).
+//!   Plaintext still held by BoringSSL (`SSL_pending`) is drained first.
 //! * **Writes are flushed before they are reported.**  `do_tls_write`
 //!   returns success only after `ssl_write_buffer_flush` has handed the
 //!   whole sealed record to the BIO; on a short BIO write it keeps the
@@ -31,10 +31,11 @@ use std::task::{Context, Poll};
 use foreign_types::ForeignTypeRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::ReadAhead;
 use crate::Stream;
 
 pub(crate) struct BoringTlsStream {
-    tls: tokio_boring::SslStream<Box<dyn Stream>>,
+    tls: tokio_boring::SslStream<ReadAhead<Box<dyn Stream>>>,
     raw_read: bool,
     raw_write: bool,
     /// The last TLS `poll_write` returned `Pending`: BoringSSL still holds
@@ -43,7 +44,8 @@ pub(crate) struct BoringTlsStream {
 }
 
 impl BoringTlsStream {
-    pub(super) fn new(tls: tokio_boring::SslStream<Box<dyn Stream>>) -> Self {
+    pub(super) fn new(mut tls: tokio_boring::SslStream<ReadAhead<Box<dyn Stream>>>) -> Self {
+        tls.get_mut().set_enabled(true);
         Self {
             tls,
             raw_read: false,
@@ -67,6 +69,7 @@ impl BoringTlsStream {
             tracing::warn!("BoringSSL raw read switch refused: ciphertext already buffered");
             return false;
         }
+        self.tls.get_mut().set_enabled(false);
         self.raw_read = true;
         tracing::debug!("BoringSSL TLS raw read passthrough enabled");
         true

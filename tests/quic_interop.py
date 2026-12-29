@@ -6,8 +6,8 @@ import select
 import socket
 import tempfile
 
-from named_inbound_interop import (IP, UUID, connect, denied, identity, port, run,
-                                   target, tcp_echo, udp_echo)
+from named_inbound_interop import (IP, UUID, concurrent_echo, connect, denied, identity,
+                                   port, run, target, tcp_echo, udp_echo)
 
 
 def check(args, root, tls, tcp, udp, reverse, case):
@@ -68,6 +68,8 @@ def check(args, root, tls, tcp, udp, reverse, case):
                     continue
                 tcp_echo(sock, tcp)
                 tcp_echo(connect(mixed, 1, remote)[0], tcp)
+                if not reverse and case in ('v5', 'hysteria2'):
+                    concurrent_echo(mixed, tcp)
                 ctrl, relay = connect(mixed, 3, 0)
                 with ctrl:
                     sizes = (13, 900, 8) if case in ('v4', 'shadowquic') else (13, 1400, 8)

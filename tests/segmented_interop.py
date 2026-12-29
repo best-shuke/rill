@@ -1,12 +1,14 @@
 """Check Mieru and Sudoku over TCP with both client/server assignments."""
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import select
 import socket
 import tempfile
 
-from named_inbound_interop import IP, connect, port, read, run, target, tcp_echo, udp_echo
+from named_inbound_interop import (IP, concurrent_echo, connect, mihomo_client, port, read,
+                                   run, target, tcp_echo, udp_echo)
 
 
 def check(args, root, tcp, udp, reverse, case):
@@ -36,15 +38,18 @@ def check(args, root, tcp, udp, reverse, case):
     remote = tcp.getsockname()[1]
     with run(command(inbound, server), ready):
         for wrong in (False, True):
-            mixed = port()
-            client = root / 'client.yaml'
             client_opts['password' if kind == 'mieru' else 'key'] = 'bad' if wrong else 'localonly'
-            client.write_text(json.dumps({
-                'mixed-port': mixed, 'log-level': 'debug',
-                'proxies': [dict(name='hop', type=kind, server=IP, port=listen,
-                                 udp=True, **client_opts)],
-                'rules': ['MATCH,hop']}))
-            with run(command(outbound, client), mixed):
+            proxy = dict(name='peer', type=kind, server=IP, port=listen, udp=True, **client_opts)
+            with ExitStack() as processes:
+                if outbound == args.mihomo:
+                    mixed = processes.enter_context(mihomo_client(outbound, root, proxy))
+                else:
+                    mixed = port()
+                    client = root / 'client.yaml'
+                    client.write_text(json.dumps({
+                        'mixed-port': mixed, 'log-level': 'debug',
+                        'proxies': [proxy], 'rules': ['MATCH,peer']}))
+                    processes.enter_context(run(command(outbound, client), mixed))
                 sock, _ = connect(mixed, 1, remote)
                 if wrong:
                     with sock:
@@ -60,6 +65,8 @@ def check(args, root, tcp, udp, reverse, case):
                         peer.sendall(payload)
                         assert read(sock, len(payload)) == payload
                 tcp_echo(connect(mixed, 1, remote)[0], tcp)
+                if kind == 'mieru':
+                    concurrent_echo(mixed, tcp)
                 ctrl, relay = connect(mixed, 3, 0)
                 with ctrl:
                     udp_echo(udp, relay, b'\0\0\0' + target(remote))
