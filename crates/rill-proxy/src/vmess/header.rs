@@ -372,7 +372,7 @@ fn encode_address(buf: &mut Vec<u8>, metadata: &Metadata) -> Result<(), String> 
     Ok(())
 }
 
-fn fnv1a32(data: &[u8]) -> u32 {
+pub(super) fn fnv1a32(data: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for &byte in data {
         hash ^= byte as u32;

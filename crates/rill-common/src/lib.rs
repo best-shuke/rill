@@ -29,6 +29,7 @@ pub mod error;
 pub mod fs_util;
 pub mod happy_eyeballs;
 pub mod home_dir;
+pub mod inbound;
 pub mod logbook;
 pub mod metadata;
 pub mod network;

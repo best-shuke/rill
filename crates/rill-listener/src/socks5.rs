@@ -1,7 +1,8 @@
 use crate::sniffer::SnifferRuntime;
 use rill_common::{AuthConfig, ConnType, Metadata, Network};
 use rill_tunnel::{route_inbound_tcp_with_socket, Tunnel};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use smol_str::SmolStr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
@@ -40,13 +41,12 @@ pub async fn handle_socks5(
                 src_port: src_addr.port(),
                 dst_ip,
                 dst_port,
-                host: Metadata::lower_host(&host),
+                host,
                 in_name: in_name.into(),
                 in_port,
                 in_user: in_user.as_deref().map(Into::into),
                 ..Default::default()
             };
-            drop(host);
             drop(in_user);
             if let Some(rt) = sniffer {
                 Box::pin(rt.sniff(&stream, &mut metadata)).await;
@@ -89,7 +89,7 @@ pub async fn handle_socks5(
 /// the UDP relay.
 enum PostHandshake {
     Connect {
-        host: String,
+        host: SmolStr,
         dst_ip: Option<IpAddr>,
         dst_port: u16,
         in_user: Option<String>,
@@ -108,15 +108,25 @@ async fn handle_socks5_inner(
 ) -> Result<PostHandshake, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = tokio::time::Instant::now() + crate::DEFAULT_HANDSHAKE_TIMEOUT;
     // 1. Version/method negotiation
-    let mut header = [0u8; 2];
-    read_exact_before(stream, &mut header, deadline).await?;
-    if header[0] != SOCKS5_VERSION {
+    // A legal greeting includes at least one method. Grab it with the
+    // header in the common case, but reject a two-byte zero-method
+    // greeting immediately. Never consume the next protocol message.
+    let mut greeting = [0u8; 257];
+    let n = tokio::time::timeout_at(deadline, stream.read(&mut greeting[..3]))
+        .await
+        .map_err(|_| "SOCKS5 handshake timed out")??;
+    if n < 2 {
+        read_exact_before(stream, &mut greeting[n..2], deadline).await?;
+    }
+    if greeting[0] != SOCKS5_VERSION {
         return Err("invalid SOCKS version".into());
     }
-    let nmethods = header[1] as usize;
-    let mut methods_buf = [0u8; 255];
-    read_exact_before(stream, &mut methods_buf[..nmethods], deadline).await?;
-    let methods = &methods_buf[..nmethods];
+    let end = 2 + usize::from(greeting[1]);
+    let received = n.max(2);
+    if received < end {
+        read_exact_before(stream, &mut greeting[received..end], deadline).await?;
+    }
+    let methods = &greeting[2..end];
 
     let in_user: Option<String> = if let Some(auth) = auth
         .filter(|a| !a.credentials.is_empty())
@@ -229,42 +239,32 @@ async fn parse_socks5_address(
     stream: &mut TcpStream,
     atyp: u8,
     deadline: tokio::time::Instant,
-) -> Result<(String, Option<IpAddr>, u16), Box<dyn std::error::Error + Send + Sync>> {
-    match atyp {
-        ATYP_IPV4 => {
-            let mut addr = [0u8; 4];
-            read_exact_before(stream, &mut addr, deadline).await?;
-            let mut port_buf = [0u8; 2];
-            read_exact_before(stream, &mut port_buf, deadline).await?;
-            let ip = IpAddr::V4(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]));
-            let port = u16::from_be_bytes(port_buf);
-            Ok((String::new(), Some(ip), port))
-        }
+) -> Result<(SmolStr, Option<IpAddr>, u16), Box<dyn std::error::Error + Send + Sync>> {
+    // Read the address and port together. Bounded reads preserve any
+    // pipelined application data for the sniffer and relay.
+    let len = match atyp {
+        ATYP_IPV4 => 4,
+        ATYP_IPV6 => 16,
         ATYP_DOMAIN => {
-            let mut len = [0u8; 1];
-            read_exact_before(stream, &mut len, deadline).await?;
-            let dlen = len[0] as usize;
-            let mut domain_buf = [0u8; 255];
-            read_exact_before(stream, &mut domain_buf[..dlen], deadline).await?;
-            let mut port_buf = [0u8; 2];
-            read_exact_before(stream, &mut port_buf, deadline).await?;
-            let host = std::str::from_utf8(&domain_buf[..dlen])
-                .map_err(|_| "invalid domain name encoding")?
-                .to_string();
-            let port = u16::from_be_bytes(port_buf);
-            Ok((host, None, port))
+            let mut size = [0; 1];
+            read_exact_before(stream, &mut size, deadline).await?;
+            usize::from(size[0])
         }
-        ATYP_IPV6 => {
-            let mut addr = [0u8; 16];
-            read_exact_before(stream, &mut addr, deadline).await?;
-            let mut port_buf = [0u8; 2];
-            read_exact_before(stream, &mut port_buf, deadline).await?;
-            let ip = IpAddr::V6(Ipv6Addr::from(addr));
-            let port = u16::from_be_bytes(port_buf);
-            Ok((String::new(), Some(ip), port))
+        _ => return Err(format!("unsupported address type: {atyp}").into()),
+    };
+    let mut body = [0; 257];
+    read_exact_before(stream, &mut body[..len + 2], deadline).await?;
+    let port = u16::from_be_bytes([body[len], body[len + 1]]);
+    let addr = &body[..len];
+    let ip = match atyp {
+        ATYP_IPV4 => IpAddr::from(<[u8; 4]>::try_from(addr)?),
+        ATYP_IPV6 => IpAddr::from(<[u8; 16]>::try_from(addr)?),
+        _ => {
+            let host = std::str::from_utf8(addr).map_err(|_| "invalid domain name encoding")?;
+            return Ok((Metadata::lower_host(host), None, port));
         }
-        _ => Err(format!("unsupported address type: {atyp}").into()),
-    }
+    };
+    Ok((SmolStr::default(), Some(ip), port))
 }
 
 async fn read_exact_before(
@@ -276,4 +276,46 @@ async fn read_exact_before(
         .await
         .map_err(|_| "SOCKS5 handshake timed out")??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coalesced_greeting_and_connect_preserve_pipelined_payload() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (atyp, addr, expected) in [
+            (ATYP_IPV4, &[1u8, 2, 3, 4][..], "1.2.3.4"),
+            (ATYP_DOMAIN, b"\x03AbC", "abc"),
+            (ATYP_IPV6, &[0; 16], "::"),
+        ] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut incoming, peer) = listener.accept().await.unwrap();
+            let mut req = vec![5, 2, 2, 0, 5, 1, 0, atyp];
+            req.extend_from_slice(addr);
+            req.extend_from_slice(&[1, 187, 42]);
+            client.write_all(&req).await.unwrap();
+            client.shutdown().await.unwrap();
+            let PostHandshake::Connect {
+                host,
+                dst_ip,
+                dst_port,
+                ..
+            } = handle_socks5_inner(&mut incoming, peer, None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected CONNECT");
+            };
+            assert_eq!(
+                dst_ip.map_or_else(|| host.to_string(), |ip| ip.to_string()),
+                expected
+            );
+            assert_eq!(dst_port, 443);
+            assert_eq!(incoming.read_u8().await.unwrap(), 42);
+        }
+    }
 }

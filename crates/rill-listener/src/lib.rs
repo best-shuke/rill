@@ -3,6 +3,8 @@
 //! Mixed, HTTP, SOCKS5, and TProxy acceptors, plus an optional TUN device
 //! inbound (feature `listener-tun`).
 
+#[cfg(feature = "listener-server")]
+pub mod server;
 pub mod sniffer;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -24,7 +26,11 @@ pub(crate) fn monotonic_ms() -> u64 {
 /// to the client waits for the client's delayed ACK (40 ms on Linux), which
 /// capped sequential 1 MiB relays at ~0.4 Gbps on loopback. Best effort: a
 /// socket that refuses the option still relays, just with Nagle.
-#[cfg(any(feature = "listener-mixed", feature = "listener-tproxy"))]
+#[cfg(any(
+    feature = "listener-server",
+    feature = "listener-mixed",
+    feature = "listener-tproxy"
+))]
 pub(crate) fn set_inbound_nodelay(stream: &tokio::net::TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!("TCP_NODELAY on inbound socket failed: {e}");

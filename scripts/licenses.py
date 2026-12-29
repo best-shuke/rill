@@ -61,6 +61,14 @@ for package in sorted(metadata['packages'], key=lambda p: (p['name'], p['version
         continue
     directory = Path(package['manifest_path']).parent
     files = license_files(directory)
+    # The embedded EasyTier crates declare a shared license one level
+    # above their manifests. Keep the path relative in the notice.
+    if package.get('license_file'):
+        declared = directory / package['license_file']
+        vendor = Path(metadata['workspace_root']) / 'vendor'
+        if (declared.resolve().is_relative_to(vendor.resolve())
+                and directory.is_relative_to(vendor) and declared not in files):
+            files.append(declared)
     if package['id'] in members and not files:
         continue
     parts += [f"\n{'=' * 72}\n{package['name']} {package['version']}\n",

@@ -1,7 +1,8 @@
 //! Cancellation-safe admission to the session's single wire writer.
 
-use crate::protocol::Frame;
+use crate::protocol::{Command, Frame, FrameCodec};
 use crate::util::{AnyTlsError, Result};
+use bytes::BytesMut;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -15,6 +16,11 @@ pub(crate) enum WriteRequest {
         frame: Frame,
         _permit: Option<OwnedSemaphorePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
+    },
+    // TCP writes reserve queue space before copying the borrowed payload.
+    Push {
+        wire: BytesMut,
+        permit: OwnedSemaphorePermit,
     },
     Flush(oneshot::Sender<Result<()>>),
 }
@@ -57,6 +63,22 @@ impl StreamWriter {
                 _permit: permit,
                 completion,
             })
+            .map_err(|_| AnyTlsError::SessionClosed)
+    }
+
+    pub(crate) fn enqueue_push(
+        &self,
+        id: u32,
+        data: &[u8],
+        permit: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        if self.budget.is_closed() {
+            return Err(AnyTlsError::SessionClosed);
+        }
+        let mut wire = BytesMut::new();
+        FrameCodec::encode_parts(Command::Push, id, data, &mut wire)?;
+        self.tx
+            .send(WriteRequest::Push { wire, permit })
             .map_err(|_| AnyTlsError::SessionClosed)
     }
 

@@ -272,6 +272,25 @@ async fn endpoint_without_h2_alpn_is_rejected() {
 }
 
 #[tokio::test]
+async fn explicit_h2_prior_knowledge_still_checks_server_identity() {
+    let endpoint = Endpoint::start(false).await;
+    for (host, matches) in [("localhost", true), ("other.test", false)] {
+        let adapter = TrustTunnelAdapter::new(
+            "fixture",
+            "127.0.0.1",
+            endpoint.addr.port(),
+            endpoint.tls(true, host),
+            Options::new("fixture".into(), "secret".into()),
+            true,
+            Transport::H2PriorKnowledge,
+            Arc::new(DirectDialer),
+        )
+        .unwrap();
+        assert_eq!(adapter.dial_tcp(&destination()).await.is_ok(), matches);
+    }
+}
+
+#[tokio::test]
 async fn authentication_failure_maps_to_proxy_auth_error() {
     let endpoint = Endpoint::start(true).await;
     let proxy = endpoint.adapter(

@@ -112,6 +112,28 @@ impl V6Codec {
         })
     }
 
+    /// Number of opening bytes containing the peer salt.
+    pub fn opening_len(&self) -> usize {
+        match &self.0 {
+            Framing::Shaped(profile) => profile.salt_block_len(),
+            Framing::Sealed => SALT_LEN,
+            Framing::Plain => 0,
+        }
+    }
+
+    /// For server replay tracking. Only remember the salt after the record
+    /// reader has successfully authenticated the first frame.
+    pub fn opening_salt(&self, block: &[u8]) -> Option<[u8; SALT_LEN]> {
+        if block.len() != self.opening_len() {
+            return None;
+        }
+        match &self.0 {
+            Framing::Shaped(profile) => Some(profile.read_salt_block(block)),
+            Framing::Sealed => block.try_into().ok(),
+            Framing::Plain => None,
+        }
+    }
+
     pub fn mode(&self) -> SnellV6Mode {
         match self.0 {
             Framing::Shaped(_) => SnellV6Mode::Default,

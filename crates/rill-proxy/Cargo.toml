@@ -9,12 +9,30 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+zerotier = ["ip-netstack", "dep:x25519-dalek", "dep:ed25519-dalek", "dep:salsa20", "dep:poly1305", "dep:subtle", "dep:lz4_flex"]
+easytier = ["ip-netstack", "dep:easycore", "dep:easytier-proto", "dep:url","dep:anyhow"]
+openvpn = ["boring/prf", "ip-netstack", "dep:boring", "dep:tokio-boring", "dep:tokio-util", "tokio-util/rt"]
+sudoku = ["dep:x25519-dalek", "dep:hmac", "dep:boring", "dep:tokio-util", "tokio-util/codec", "tokio-util/io"]
+mieru = ["dep:boring", "dep:tokio-util", "tokio-util/codec", "tokio-util/io"]
+tailscale = ["dep:tailscale"]
+shadowquic = ["dep:quinn-jls","dep:rcgen"]
+masque = ["tuic","ip-netstack","dep:tokio-boring","dep:h2","rill-transport/h2"]
+ip-netstack = ["dep:tokio-smoltcp","dep:ipnet"]
+wireguard = ["dep:boringtun","ip-netstack"]
+ssr = ["dep:tokio-util", "tokio-util/io","dep:subtle","ss","dep:sha1","dep:hmac","dep:md-5","dep:aes","dep:adler2","dep:crc32fast"]
+hysteria = ["tuic"]
+tuic = ["hysteria2", "dep:blake3", "dep:boring-sys", "dep:foreign-types"]
+ssh = ["dep:russh"]
+naive = ["dep:h2", "dep:boring", "rill-transport/h2"]
+# Single-stream smux v1 only. GOST has no dependency on sing-mux, yamux or H2.
+gost-relay = ["dep:tokio-util"]
 # XPro/1 is opt-in and excluded from full.
 xpro = ["dep:xpro-client", "dep:url", "dep:h2"]
-default = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun"]
+default = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "sudoku", "mieru", "ssr", "hysteria", "tuic", "naive", "gost-relay", "snell", "hysteria2", "mux", "kcptun"]
 ss = ["dep:shadowsocks", "rill-transport/simple-obfs", "rill-transport/shadow-tls", "rill-transport/restls", "rill-transport/jls"]
 trojan = []
 vless = []
+vmess-server = ["vmess", "dep:shake"]
 vmess = ["dep:md-5", "dep:hmac", "dep:aes", "dep:boring", "dep:crc32fast"]
 # Vision's UDP carrier is XUDP over a Vision-protected Mux.Cool connection.
 vless-vision = ["vless", "mux"]
@@ -46,7 +64,8 @@ anytls = ["dep:rill-anytls"]
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
 hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:webpki-root-certs", "dep:tokio-util"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
-trusttunnel = ["dep:h2", "dep:tokio-util"]
+trusttunnel-wire = []
+trusttunnel = ["trusttunnel-wire", "dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
 # same vendored BoringSSL as `hysteria2`, so it links no second crypto
 # library — but quiche is not in an H2-only build's graph at all, so this is
@@ -73,6 +92,27 @@ ech-tls-tunnel = ["ss"]
 kcptun = ["ss", "mux", "dep:tokio-util", "rill-transport/kcptun"]
 
 [dependencies]
+ed25519-dalek = { version = "3", optional = true }
+salsa20 = { version = "0.10", optional = true }
+poly1305 = { version = "0.8", optional = true }
+lz4_flex = { version = "0.13", default-features = false, features = ["safe-decode"], optional = true }
+easycore = {package = "easytier-core",version="=2.7.0",path="../../vendor/easytier/easytier-core",default-features=false,features=["aes-gcm"],optional=true}
+easytier-proto = {version="=2.7.0",path="../../vendor/easytier/easytier-proto",default-features=false,features=["core"],optional=true}
+anyhow = {workspace=true, optional=true}
+tailscale = { version = "0.8.1", optional = true, default-features = false }
+quinn-jls={version="0.4.1",default-features=false,features=["runtime-tokio","rustls-ring"],optional=true}
+rcgen={version="0.13",optional=true}
+tokio-boring = {workspace=true,optional=true}
+tokio-smoltcp={version="=0.5.1",optional=true}
+ipnet={workspace=true,optional=true}
+boringtun={version="0.7.1",default-features=false,optional=true}
+subtle={workspace=true,optional=true}
+adler2 = {version="2",optional=true}
+sha1={workspace=true,optional=true}
+boring-sys = {workspace=true, optional=true}
+foreign-types = {workspace=true,optional=true}
+russh = { version="0.63.1", optional=true, default-features=false, features=["ring","rsa"] }
+shake = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 xpro-client = { path = "../../vendor/xpro/crates/xpro-client", version = "=0.1.0", optional = true }
 rill-common = { workspace = true }
@@ -87,8 +127,8 @@ rill-anytls = { workspace = true, optional = true }
 # `boring` crate's vendored copy). No rustls, no second crypto library.
 quiche = { workspace = true, optional = true }
 # BoringSSL SslContextBuilder for the quiche TLS config (cert verify / pin),
-# and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
-# `boring` crate (and vendored library) rill-transport links.
+# and record AEAD for Snell, Sudoku, VMess and VLESS encryption (`src/aead.rs`).
+# Shares the `boring` crate and vendored library with rill-transport.
 boring = { workspace = true, optional = true }
 # Mozilla CA roots for the hysteria2 quiche verify store (mirrors rill-transport).
 webpki-root-certs = { workspace = true, optional = true }

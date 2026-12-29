@@ -1,9 +1,7 @@
 //! Demand-driven VMess records: no worker tasks or plaintext duplex queues.
 
-use super::{
-    body::BodyCipher,
-    header::{self, Security},
-};
+use super::header;
+use super::{body::BodyCipher, header::Security};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -21,10 +19,16 @@ enum ReadState {
     Eof,
 }
 
+#[cfg(not(target_os = "macos"))]
+type Transport = Box<dyn rill_transport::Stream>;
+#[cfg(target_os = "macos")]
 type Transport = crate::record_io::RecordIo<Box<dyn rill_transport::Stream>>;
 
 pub(super) struct VmessConn {
     inner: Option<Transport>,
+    #[cfg(feature = "vmess-server")]
+    masks: Option<Box<super::server::Masks>>,
+    datagram: bool,
     read_cipher: BodyCipher,
     write_cipher: BodyCipher,
     response_key: [u8; 16],
@@ -66,6 +70,27 @@ fn poll_fill<S: AsyncRead + Unpin>(
 }
 
 impl VmessConn {
+    #[cfg(feature = "vmess-server")]
+    pub(super) fn server(
+        stream: Box<dyn rill_transport::Stream>,
+        security: Security,
+        (key, iv): ([u8; 16], [u8; 16]),
+        (response_key, response_iv): ([u8; 16], [u8; 16]),
+        options: u8,
+        datagram: bool,
+    ) -> Self {
+        let mut conn = Self::with_ciphers(
+            stream,
+            BodyCipher::from_response_keys(security, &key, &iv),
+            BodyCipher::new_writer(security, &response_key, &response_iv),
+            None,
+        );
+        conn.masks = super::server::Masks::new(&iv, &response_iv, options);
+        conn.datagram = datagram;
+        conn
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn new(
         stream: Box<dyn rill_transport::Stream>,
         security: Security,
@@ -74,14 +99,39 @@ impl VmessConn {
         response_v: u8,
     ) -> Self {
         let (response_key, response_iv) = header::response_body_keys(&key, &iv);
+        Self::with_ciphers(
+            stream,
+            BodyCipher::from_response_keys(security, &response_key, &response_iv),
+            BodyCipher::new_writer(security, &key, &iv),
+            Some((response_key, response_iv, response_v)),
+        )
+    }
+
+    fn with_ciphers(
+        stream: Box<dyn rill_transport::Stream>,
+        read_cipher: BodyCipher,
+        write_cipher: BodyCipher,
+        response: Option<([u8; 16], [u8; 16], u8)>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        let stream = crate::record_io::RecordIo::new(stream);
+        let state = if response.is_some() {
+            ReadState::HeaderLength
+        } else {
+            ReadState::Length
+        };
+        let (response_key, response_iv, response_v) = response.unwrap_or_default();
         Self {
-            inner: Some(crate::record_io::RecordIo::new(stream)),
-            read_cipher: BodyCipher::from_response_keys(security, &response_key, &response_iv),
-            write_cipher: BodyCipher::new_writer(security, &key, &iv),
+            #[cfg(feature = "vmess-server")]
+            masks: None,
+            datagram: false,
+            inner: Some(stream),
+            read_cipher,
+            write_cipher,
             response_key,
             response_iv,
             response_v,
-            state: ReadState::HeaderLength,
+            state,
             header_length: [0; 18],
             length: [0; 2],
             read_buf: Vec::new(),
@@ -179,7 +229,14 @@ impl VmessConn {
                         self.state = ReadState::Eof;
                         return Poll::Ready(Ok(()));
                     }
-                    let len = usize::from(u16::from_be_bytes(self.length));
+                    let wire = u16::from_be_bytes(self.length);
+                    #[cfg(feature = "vmess-server")]
+                    let len = match &mut self.masks {
+                        Some(m) => m.length(wire)?,
+                        None => usize::from(wire),
+                    };
+                    #[cfg(not(feature = "vmess-server"))]
+                    let len = usize::from(wire);
                     if len == 0 {
                         self.state = ReadState::Eof;
                         return Poll::Ready(Ok(()));
@@ -197,6 +254,10 @@ impl VmessConn {
                     ))? {
                         return Poll::Ready(Err(truncated()));
                     }
+                    #[cfg(feature = "vmess-server")]
+                    if let Some(m) = &self.masks {
+                        m.strip(&mut self.read_buf);
+                    }
                     self.read_cipher.open_record(&mut self.read_buf)?;
                     self.read_pos = 0;
                     self.state = ReadState::Plaintext;
@@ -210,7 +271,7 @@ impl VmessConn {
                         self.state = ReadState::Length;
                     }
                     if n != 0 {
-                        if n < 8192 || out.remaining() == 0 {
+                        if self.datagram || n < 8192 || out.remaining() == 0 {
                             return Poll::Ready(Ok(()));
                         }
                         continue;
@@ -265,8 +326,19 @@ impl AsyncWrite for VmessConn {
             return Poll::Ready(Ok(0));
         }
         ready!(this.poll_drain(cx))?;
-        let n = buf.len().min(BodyCipher::max_plaintext());
+        let n = if this.datagram {
+            if buf.len() > u16::MAX as usize - 16 - 63 {
+                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+            }
+            buf.len()
+        } else {
+            buf.len().min(BodyCipher::max_plaintext())
+        };
         this.write_cipher.prepare_record(&buf[..n])?;
+        #[cfg(feature = "vmess-server")]
+        if let Some(m) = &mut this.masks {
+            m.apply(this.write_cipher.pending_record_mut())?;
+        }
         // The bounded frame owns accepted plaintext under backpressure.
         // Retry it before consuming any subsequent application bytes.
         if let Poll::Ready(Err(error)) = this.poll_drain(cx) {
@@ -320,7 +392,7 @@ impl AsyncWrite for VmessConn {
 
 impl rill_common::ProxyConn for VmessConn {}
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::future::poll_fn;

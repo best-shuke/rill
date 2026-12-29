@@ -306,6 +306,11 @@ impl BodyCipher {
         Ok(())
     }
 
+    #[cfg(feature = "vmess-server")]
+    pub(super) fn pending_record_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.write_buf
+    }
+
     pub(super) fn pending_record(&self) -> &[u8] {
         &self.write_buf
     }

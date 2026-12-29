@@ -21,11 +21,15 @@ const DGRAM_QUEUE_LEN: usize = 1024;
 
 /// Build a client `quiche::Config` for the given hysteria2 config.
 pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
+    quic_config(client_context(config.insecure, &config.pin_sha256)?)
+}
+
+pub(crate) fn client_context(insecure: bool, pin: &str) -> Result<SslContextBuilder> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| Error::tls(format!("boring SslContextBuilder: {e}")))?;
 
-    let pin = parse_sha256_pin(&config.pin_sha256)?;
-    match server_cert_verifier(config.insecure, pin) {
+    let pin = parse_sha256_pin(pin)?;
+    match server_cert_verifier(insecure, pin) {
         CertVerifier::Pin(expected) => {
             ssl.set_verify_callback(SslVerifyMode::PEER, move |_preverify_ok, ctx| {
                 leaf_matches_pin(ctx, &expected)
@@ -41,6 +45,10 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
         }
     }
 
+    Ok(ssl)
+}
+
+pub(crate) fn quic_config(ssl: SslContextBuilder) -> Result<quiche::Config> {
     // quiche installs the SNI as the verify-param hostname per connection and
     // only touches the verify mode through `verify_peer`, which the client
     // never calls, so the choice above is what BoringSSL enforces.
@@ -50,6 +58,10 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     quic.set_application_protos(&[ALPN_H3])
         .map_err(|e| Error::tls(format!("quiche alpn: {e}")))?;
     quic.set_max_idle_timeout(u64::try_from(MAX_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX));
+    // Probe from QUIC's safe 1200-byte minimum. Leave headroom for
+    // IPv6, UDP and up to 16 bytes of outer obfuscation on a 1500 path.
+    quic.set_max_send_udp_payload_size(1436);
+    quic.discover_pmtu(true);
     quic.set_initial_max_data(CONN_RECEIVE_WINDOW);
     quic.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
     quic.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);

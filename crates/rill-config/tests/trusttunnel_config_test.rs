@@ -437,6 +437,7 @@ mod enabled {
         for (extra, expected) in [
             ("udp: 'true'\n", "udp"),
             ("health-check: 1\n", "health-check"),
+            ("h2-prior-knowledge: 1\n", "h2-prior-knowledge"),
             ("quic: 'false'\n", "quic"),
             ("sni: 12\n", "sni"),
             ("name-cert-verify: false\n", "name-cert-verify"),
@@ -473,6 +474,10 @@ mod enabled {
         // The transport decides the ALPN, so each one rejects the other's.
         for (extra, expected) in [
             ("quic: true\nalpn: [h2]\n", "alpn: [h3]"),
+            (
+                "quic: true\nh2-prior-knowledge: true\n",
+                "h2-prior-knowledge",
+            ),
             ("alpn: [h3]\n", "alpn: [h2]"),
             (
                 "quic: true\nclient-fingerprint: chrome\n",

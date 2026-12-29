@@ -12,6 +12,27 @@ keywords = ["proxy", "clash", "mihomo", "vpn", "networking"]
 categories = ["network-programming", "command-line-utilities"]
 
 [features]
+# Opt-in interoperability build. Includes experimental Tailscale and LGPL
+# EasyTier. See docs/mihomo-protocols.md before deploying or distributing.
+mihomo-protocols = [
+    "full", "listener-shadowsocks", "trusttunnel-h3", "shadowquic", "ssh",
+    "wireguard", "masque", "openvpn", "tailscale", "zerotier", "easytier",
+]
+zerotier = ["rill-config/zerotier"]
+easytier = ["rill-config/easytier"]
+openvpn = ["rill-config/openvpn"]
+sudoku = ["rill-config/sudoku", "rill-proxy/sudoku"]
+mieru = ["rill-config/mieru", "rill-proxy/mieru"]
+tailscale = ["rill-config/tailscale"]
+shadowquic = ["rill-proxy/shadowquic","rill-config/shadowquic","rill-listener/shadowquic"]
+masque = ["rill-proxy/masque","rill-config/masque"]
+wireguard = ["rill-proxy/wireguard","rill-config/wireguard"]
+ssr = ["rill-proxy/ssr","rill-config/ssr"]
+hysteria = ["rill-proxy/hysteria","rill-config/hysteria"]
+tuic = ["rill-proxy/tuic", "rill-config/tuic"]
+ssh = ["rill-proxy/ssh", "rill-config/ssh"]
+naive = ["rill-proxy/naive", "rill-config/naive"]
+gost-relay = ["rill-config/gost-relay", "rill-proxy/gost-relay"]
 # XPro/1 is opt-in and excluded from full.
 xpro = ["rill-config/xpro", "rill-proxy/xpro"]
 # Default desktop bundle; release builds additionally enable opt-in XPro.
@@ -80,13 +101,14 @@ listener-tun = ["rill-listener/listener-tun", "rill-api/listener-tun"]
 # and `minimal` (server scenario; ADR-0007 binary-size caps) — enable with
 # an explicit `--features listener-shadowsocks`.
 listener-shadowsocks = ["rill-listener/listener-shadowsocks"]
+listener-server = ["rill-listener/listener-server"]
 
 # Convenience bundles
 minimal = ["ss", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "sudoku", "mieru", "ssr", "hysteria", "tuic", "naive", "gost-relay", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun",
     "dns-server", "dns-encrypted",
-    "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
+    "listener-server", "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "logbook",
 ]
 

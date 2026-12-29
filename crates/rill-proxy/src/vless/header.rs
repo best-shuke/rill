@@ -30,7 +30,7 @@
 //!   where 0x0A = field 1 wire-type 2, 0x10 = varint 16 (string length)
 // upstream SHA: xray-core/xray-core (2024) — pin on first Vision integration
 
-use bytes::{BufMut, BytesMut};
+use bytes::BufMut;
 use rill_common::Metadata;
 
 // ─── Address type ─────────────────────────────────────────────────────────────
@@ -54,7 +54,7 @@ impl VlessAddr {
         if s.len() > 255 {
             return Err(format!(
                 "vless: domain '{}…' is {} bytes; max 255 (would be silently truncated)",
-                &s[..s.len().min(20)],
+                s.chars().take(20).collect::<String>(),
                 s.len()
             ));
         }
@@ -101,7 +101,7 @@ pub(crate) enum Cmd {
 ///
 /// upstream: transport/vless/encoding.go::EncodeRequestHeader
 pub(crate) fn encode_request(
-    dst: &mut BytesMut,
+    dst: &mut impl BufMut,
     uuid_bytes: &[u8; 16],
     flow: Option<&str>,
     cmd: Cmd,
@@ -145,7 +145,7 @@ pub(crate) fn encode_request(
 /// Append the flow addon block (length byte + protobuf blob, if any).
 ///
 /// NOT prost — two hardcoded bytes + string copy (spec §Addon encoding).
-fn put_flow_addon(dst: &mut BytesMut, flow: Option<&str>) {
+fn put_flow_addon(dst: &mut impl BufMut, flow: Option<&str>) {
     match flow {
         Some("xtls-rprx-vision") => {
             dst.put_u8(18); // addon_length = 18
@@ -168,7 +168,7 @@ fn put_flow_addon(dst: &mut BytesMut, flow: Option<&str>) {
 /// vless/protocol.go::ReadRequest mirrors it by skipping the address parse
 /// for `CommandMux`.
 #[cfg(feature = "mux")]
-pub(crate) fn encode_mux_request(dst: &mut BytesMut, uuid_bytes: &[u8; 16], flow: Option<&str>) {
+pub(crate) fn encode_mux_request(dst: &mut impl BufMut, uuid_bytes: &[u8; 16], flow: Option<&str>) {
     dst.put_u8(0x00); // version
     dst.put_slice(uuid_bytes);
     put_flow_addon(dst, flow);
@@ -176,7 +176,7 @@ pub(crate) fn encode_mux_request(dst: &mut BytesMut, uuid_bytes: &[u8; 16], flow
 }
 
 // The VLESS response header `[version][addon_length][addon…]` is consumed
-// by `VlessConn::poll_read` (TCP) and `VlessUdpReader::read_packet` (UDP)
+// by `VlessConn::poll_read` (TCP and UDP)
 // with persistent, cancellation-safe progress in `vless/conn.rs`.
 
 // ─── Unit tests (§A, §B) ─────────────────────────────────────────────────────
@@ -382,6 +382,7 @@ mod tests {
         let name = "a".repeat(256);
         let result = VlessAddr::domain(&name);
         assert!(result.is_err(), "256-byte domain must be rejected");
+        assert!(VlessAddr::domain(&"例".repeat(90)).is_err());
     }
 
     // ─── A10: IDN not punycoded ───────────────────────────────────────────────
@@ -439,7 +440,7 @@ mod tests {
     }
 
     // Response-header decode coverage (B1-B4) lives with the consumers
-    // now: `vless/conn.rs` tests `VlessUdpReader` for version mismatch,
+    // now: `vless/conn.rs` tests `VlessConn` for version mismatch,
     // addon discard and truncated-header errors.
 
     /// A >255-byte `host` must error instead of silently truncating the

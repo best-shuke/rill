@@ -724,6 +724,7 @@ fn listener_feature_gate(spec: &rill_config::ListenerSpec) -> Option<&'static st
         S::Mixed | S::Http | S::Socks5 => {
             (!cfg!(feature = "listener-mixed")).then_some("listener-mixed")
         }
+        S::Server(_) => (!cfg!(feature = "listener-server")).then_some("listener-server"),
         S::TProxy { .. } => (!cfg!(feature = "listener-tproxy")).then_some("listener-tproxy"),
         S::Shadowsocks(_) => {
             (!cfg!(feature = "listener-shadowsocks")).then_some("listener-shadowsocks")
@@ -1450,6 +1451,32 @@ async fn run(
                     );
                 }
             }
+            ListenerSpec::Server(cfg) => {
+                #[cfg(feature = "listener-server")]
+                {
+                    match rill_listener::server::start(
+                        tunnel.clone(),
+                        &nl.name,
+                        addr,
+                        cfg,
+                        nl.max_connections,
+                    )
+                    .await
+                    {
+                        Ok(bound) => nl.port = bound.port(),
+                        Err(err) => {
+                            listener_failed(&nl.name, &err.to_string());
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "listener-server"))]
+                tracing::warn!(
+                    "listener '{}': {} requires feature 'listener-server'",
+                    nl.name,
+                    cfg.type_name()
+                );
+            }
             ListenerSpec::Shadowsocks(cfg) => {
                 #[cfg(feature = "listener-shadowsocks")]
                 {
@@ -1593,7 +1620,7 @@ async fn run(
             let mut listener = TunListener::new(
                 tunnel.clone(),
                 tun_config_to_listener_config(&config.tun),
-                "rill-tun".to_string(),
+                config.tun.listener_name.clone(),
             )
             .with_readiness_signal(ready_tx);
             // The global-route binding installed before the config build

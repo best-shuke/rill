@@ -5,7 +5,7 @@ use rill_common::{
 use std::net::SocketAddr;
 
 pub struct RejectAdapter {
-    drop: bool,
+    name: smol_str::SmolStr,
     adapter_type: AdapterType,
     health: ProxyHealth,
 }
@@ -13,7 +13,7 @@ pub struct RejectAdapter {
 impl RejectAdapter {
     pub fn new(drop: bool) -> Self {
         Self {
-            drop,
+            name: if drop { "REJECT-DROP" } else { "REJECT" }.into(),
             adapter_type: if drop {
                 AdapterType::RejectDrop
             } else {
@@ -23,23 +23,28 @@ impl RejectAdapter {
         }
     }
 
+    /// User-defined mihomo `type: reject` nodes retain their configured name.
+    pub fn named(name: &str) -> Self {
+        Self::typed(name, AdapterType::Reject)
+    }
+
     /// `PASS` built-in — upstream `outbound.NewPass()`: a `Reject`-shaped
     /// nop whose `Pass` type tag tells the match loop to skip the rule
     /// silently. Never dialed when the matcher honors the tag.
     pub fn pass() -> Self {
-        Self::typed(AdapterType::Pass)
+        Self::typed("PASS", AdapterType::Pass)
     }
 
     /// `PASS-RULE` built-in — upstream `outbound.NewPassRule()`: skipped
     /// inside SUB-RULE blocks; at top level it dials as a plain reject
     /// (immediate EOF), same as upstream.
     pub fn pass_rule() -> Self {
-        Self::typed(AdapterType::PassRule)
+        Self::typed("PASS-RULE", AdapterType::PassRule)
     }
 
-    fn typed(adapter_type: AdapterType) -> Self {
+    fn typed(name: &str, adapter_type: AdapterType) -> Self {
         Self {
-            drop: false,
+            name: name.into(),
             adapter_type,
             health: ProxyHealth::new(),
         }
@@ -109,12 +114,7 @@ impl ProxyPacketConn for RejectPacketConn {
 #[async_trait]
 impl ProxyAdapter for RejectAdapter {
     fn name(&self) -> &str {
-        match self.adapter_type {
-            AdapterType::Pass => "PASS",
-            AdapterType::PassRule => "PASS-RULE",
-            AdapterType::RejectDrop => "REJECT-DROP",
-            _ => "REJECT",
-        }
+        &self.name
     }
 
     fn adapter_type(&self) -> AdapterType {
@@ -130,7 +130,7 @@ impl ProxyAdapter for RejectAdapter {
     }
 
     async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        if self.drop {
+        if self.adapter_type == AdapterType::RejectDrop {
             // Sleep for a long time to simulate DROP behavior
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }

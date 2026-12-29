@@ -1288,13 +1288,13 @@ proxies:
 async fn test_unsupported_proxy_type_skipped() {
     let yaml = r#"
 proxies:
-  - name: "wireguard-server"
-    type: wireguard
+  - name: "unknown-server"
+    type: unknown-protocol
     server: "1.2.3.4"
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!config.proxies.contains_key("wireguard-server"));
+    assert!(!config.proxies.contains_key("unknown-server"));
 }
 
 #[tokio::test]
@@ -3098,8 +3098,8 @@ geox-url:
 }
 
 /// mihomo listener `users:` replace the global `authentication` for that
-/// listener; `[]` turns it off; vmess-shaped users on an unsupported
-/// inbound do not break the config.
+/// listener. An empty list turns it off. UUID-based credentials stay
+/// local to the VMess handler.
 #[tokio::test]
 async fn listener_users_are_parsed() {
     let config = load_config_from_str(
@@ -3109,7 +3109,7 @@ listeners:
   - {name: s, type: socks, port: 27101, listen: 127.0.0.1, users: [{username: aaa, password: bbb}]}
   - {name: open, type: mixed, port: 27102, listen: 127.0.0.1, users: []}
   - {name: default, type: http, port: 27103, listen: 127.0.0.1}
-  - {name: vm, type: vmess, port: 27104, listen: 127.0.0.1, users: [{username: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 1}]}
+  - {name: vm, type: vmess, port: 27104, listen: 127.0.0.1, users: [{username: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 0}]}
 "#,
     )
     .await
@@ -3130,7 +3130,7 @@ listeners:
     );
     assert_eq!(users("open"), Some(Vec::new()));
     assert_eq!(users("default"), None);
-    assert!(config.listeners.named.iter().all(|l| l.name != "vm"));
+    assert_eq!(users("vm"), None);
 
     let err = load_config_from_str(
         "listeners:\n  - {name: s, type: socks, port: 27105, users: [{username: x}]}\n",
@@ -3139,4 +3139,281 @@ listeners:
     .err()
     .expect("a user without a password is an error");
     assert!(err.to_string().contains("users[0]"), "{err}");
+}
+
+#[tokio::test]
+async fn named_reject_preserves_name_and_rejects_without_dialing() {
+    use tokio::io::AsyncReadExt;
+    let cfg = load_config_from_str(
+        "proxies: [{name: blocked, type: reject}]\nrules: [\"MATCH,blocked\"]",
+    )
+    .await
+    .unwrap();
+    let proxy = &cfg.proxies["blocked"];
+    assert_eq!(proxy.name(), "blocked");
+    assert_eq!(proxy.adapter_type(), rill_common::AdapterType::Reject);
+    assert!(proxy.support_udp());
+    assert_eq!(
+        proxy
+            .dial_tcp(&Default::default())
+            .await
+            .unwrap()
+            .read(&mut [0])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(cfg.proxies["REJECT"].name(), "REJECT");
+}
+
+#[tokio::test]
+async fn gost_relay_config_contract() {
+    use rill_common::AdapterType;
+    use rill_config::proxy_parser::parse_proxy;
+    let node = |extra: &str| {
+        serde_yaml::from_str(&format!(
+            "name: relay\ntype: gost-relay\nserver: 127.0.0.1\nport: 443\n{extra}"
+        ))
+        .unwrap()
+    };
+    let good = node("tls: true\nws: true\nmux: true\nws-opts: {path: /ws, headers: {Host: example.org}}\nudp: true");
+    #[cfg(feature = "gost-relay")]
+    {
+        let proxy = parse_proxy(&good, false).unwrap();
+        assert_eq!(proxy.adapter_type(), AdapterType::GostRelay);
+        assert_eq!(proxy.name(), "relay");
+        assert!(proxy.support_udp());
+        assert!(!parse_proxy(&node(""), false).unwrap().support_udp());
+        for bad in [
+            "tls: invalid",
+            "ws: true\nws-opts: []",
+            "mux: {}",
+            "udp: yes-please",
+            "fingerprint: abc",
+            "tls: true\nfingerprint: chrome",
+            "tls: true\nprivate-key: /tmp/key",
+        ] {
+            assert!(parse_proxy(&node(bad), false).is_err(), "{bad}");
+        }
+    }
+    #[cfg(not(feature = "gost-relay"))]
+    assert!(parse_proxy(&good, false)
+        .err()
+        .unwrap()
+        .contains("--features gost-relay"));
+
+    let cfg = load_config_from_str(
+        "proxies: [{name: broken, type: gost-relay, server: localhost, port: 0}]",
+    )
+    .await
+    .unwrap();
+    let proxy = &cfg.proxies["broken"];
+    assert_eq!(proxy.adapter_type(), AdapterType::GostRelay);
+    assert!(!proxy.alive());
+    assert!(proxy.dial_tcp(&Default::default()).await.is_err());
+}
+
+#[tokio::test]
+async fn gost_relay_provider_keeps_failed_nodes_bound() {
+    use rill_config::proxy_provider::ProxyProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.yaml");
+    std::fs::write(&path, "proxies:\n  - {name: broken, type: gost-relay, server: localhost, port: 443, tls: invalid}\n").unwrap();
+    let raw = serde_yaml::from_str(&format!("type: file\npath: {}\n", path.display())).unwrap();
+    let provider = ProxyProvider::new(
+        "relay",
+        &raw,
+        Some(dir.path()),
+        false,
+        false,
+        Default::default(),
+    )
+    .unwrap();
+    provider.acquire_initial().await.unwrap();
+    let proxies = provider.proxies();
+    assert_eq!(proxies.len(), 1);
+    let dead = &proxies[0];
+    assert_eq!(dead.name(), "broken");
+    assert_eq!(dead.adapter_type(), rill_common::AdapterType::GostRelay);
+    assert!(!dead.alive());
+    assert!(dead.support_udp());
+    assert!(dead.dial_udp(&Default::default()).await.is_err());
+}
+
+#[tokio::test]
+async fn named_server_listener_contract() {
+    use rill_common::inbound::Protocol;
+    let cfg = load_config_from_str(
+        r#"
+listeners:
+  - {name: fixed, type: tunnel, network: [udp], target: "[::1]:5353"}
+  - {name: id, type: vless, users: [{username: alice, uuid: test-value}]}
+  - {name: pw, type: trojan, allow-insecure: true, users: [{password: secret-value}]}
+  - {name: pool, type: anytls, allow-insecure: true, users: {bob: secret-value}}
+  - {name: vm, type: vmess, users: [{username: 1, uuid: secret-value, alterId: 0}]}
+rules:
+  - IN-TYPE,TUNNEL/VLESS/TROJAN/ANYTLS/NAIVE/VMESS,DIRECT
+  - MATCH,REJECT
+"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cfg.listeners.named.len(), 5);
+    let listeners = &cfg.listeners.named;
+    assert_eq!(listeners[4].spec.type_name(), "vmess");
+    assert_eq!(listeners[1].spec.type_name(), "vless");
+    assert_eq!(listeners[2].spec.type_name(), "trojan");
+    assert_eq!(listeners[3].spec.type_name(), "anytls");
+    assert!(!format!("{listeners:?}").contains("secret-value"));
+    let ListenerSpec::Server(server) = &listeners[0].spec else {
+        panic!()
+    };
+    assert!(
+        matches!(&server.protocol,Protocol::Tunnel{host,port:5353,tcp:false,udp:true} if host=="::1")
+    );
+}
+
+#[tokio::test]
+async fn named_server_listener_rejects_unsafe_or_ambiguous_options() {
+    for fields in [
+        "type: snell, psk: short, version: 6",
+        "type: snell, version: 4, psk: test, mode: unshaped",
+        "type: tunnel, target: host:80, network: []",
+        "type: tunnel, target: host:0, network: [tcp]",
+        "type: tunnel, target: host:80, network: [tcp], proxy: forbidden",
+        "type: vmess, users: [{uuid: x, alterId: 1}]",
+        "type: vmess, users: [{uuid: x}, {uuid: x}]",
+        "type: vless, users: []",
+        "type: vless, users: [{uuid: test, flow: xtls-rprx-vision}]",
+        "type: vless, users: [{uuid: test}], private-key: missing",
+        "type: vless, users: [{uuid: test}], client-auth-cert: inline",
+        "type: vless, users: [{uuid: test}], reality-config: {enable: true}",
+        "type: vless, users: [{uuid: test}], udp-timeout: 0",
+        "type: trojan, users: [{password: test}]",
+        "type: trojan, users: [{password: test}], certificate: junk, private-key: key",
+        "type: trojan, allow-insecure: true, users: [{password: test}, {password: test}]",
+        "type: trusttunnel, users: [{username: a, password: test}]",
+        "type: trusttunnel, network: [udp], users: [{username: a, password: test}]",
+        "type: naive, users: [{username: a, password: test}]",
+        "type: anytls, users: {a: test, b: test}, allow-insecure: true",
+    ] {
+        let yaml = format!("listeners:\n  - {{name: test, {fields}}}\n");
+        assert!(load_config_from_str(&yaml).await.is_err(), "{fields}");
+    }
+}
+
+#[tokio::test]
+async fn naive_node_contract() {
+    use rill_config::proxy_parser::parse_proxy;
+    let node = |extra: &str| {
+        serde_yaml::from_str(&format!(
+            "name: hop\ntype: naive\nserver: localhost\nport: 443\n{extra}"
+        ))
+        .unwrap()
+    };
+    let good = node("protocol: https\nudp: true\nudp-over-tcp: true\nudp-over-tcp-version: 2");
+    #[cfg(feature = "naive")]
+    {
+        let proxy = parse_proxy(&good, false).unwrap();
+        assert_eq!(proxy.adapter_type(), rill_common::AdapterType::Naive);
+        assert!(proxy.support_udp());
+        assert!(!parse_proxy(&node("udp: true"), false)
+            .unwrap()
+            .support_udp());
+        for bad in [
+            "protocol: quic",
+            "udp-over-tcp-version: 3",
+            "ca: missing",
+            "skip-cert-verify: true",
+            "username: 'a:b'",
+            "ech-opts: {enable: true}",
+        ] {
+            assert!(parse_proxy(&node(bad), false).is_err(), "{bad}");
+        }
+    }
+    #[cfg(not(feature = "naive"))]
+    assert!(parse_proxy(&good, false).is_err());
+    let cfg=load_config_from_str("proxies: [{name: hop, type: naive, server: test, port: 443, protocol: quic}]\nrules: [\"MATCH,hop\"]").await.unwrap();
+    assert_eq!(
+        cfg.proxies["hop"].adapter_type(),
+        rill_common::AdapterType::Naive
+    );
+    assert!(cfg.proxies["hop"]
+        .dial_tcp(&Default::default())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn invalid_tunnel_nodes_stay_bound_in_lenient_configs() {
+    use rill_common::AdapterType;
+    for (kind, adapter) in [
+        ("wireguard", AdapterType::WireGuard),
+        ("zerotier", AdapterType::ZeroTier),
+        ("easytier", AdapterType::EasyTier),
+        ("openvpn", AdapterType::OpenVpn),
+        ("masque", AdapterType::Masque),
+        ("tailscale", AdapterType::Tailscale),
+        ("ssh", AdapterType::Ssh),
+        ("sudoku", AdapterType::Sudoku),
+        ("mieru", AdapterType::Mieru),
+        ("ssr", AdapterType::ShadowsocksR),
+        ("tuic", AdapterType::Tuic),
+        ("hysteria", AdapterType::Hysteria),
+        ("shadowquic", AdapterType::ShadowQuic),
+        ("rematch", AdapterType::Rematch),
+    ] {
+        let yaml = format!("proxies: [{{name: broken, type: {kind}, server: 127.0.0.1, port: 443}}]\nrules: ['MATCH,broken']\n");
+        let config = load_config_from_str(&yaml).await.unwrap();
+        let node = &config.proxies["broken"];
+        assert_eq!(node.adapter_type(), adapter, "{kind}");
+        assert!(!node.alive(), "{kind}");
+        assert!(node.dial_tcp(&Default::default()).await.is_err(), "{kind}");
+        assert!(node.dial_udp(&Default::default()).await.is_err(), "{kind}");
+    }
+}
+
+#[test]
+fn optional_protocols_validate_before_dial() {
+    use rill_config::proxy_parser::parse_proxy;
+    for (feature, enabled, fields) in [
+        (
+            "easytier",
+            cfg!(feature = "easytier"),
+            "network-name: smoke, network-secret: test, ipv4: 10.22.0.1/24, peers: ['tcp://127.0.0.1:21010']",
+        ),
+        (
+            "tailscale",
+            cfg!(feature = "tailscale"),
+            "ephemeral: true, auth-key: local-test",
+        ),
+        (
+            "shadowquic",
+            cfg!(feature = "shadowquic"),
+            "username: test, password: local-test, sni: localhost",
+        ),
+        (
+            "ssh",
+            cfg!(feature = "ssh"),
+            "username: test, password: local-test",
+        ),
+        (
+            "mieru",
+            cfg!(feature = "mieru"),
+            "username: test, password: local-test, transport: TCP",
+        ),
+        (
+            "sudoku",
+            cfg!(feature = "sudoku"),
+            "key: local-test, http-mask: false",
+        ),
+    ] {
+        let yaml =
+            format!("{{name: hop, type: {feature}, server: 127.0.0.1, port: 443, {fields}}}");
+        let data = serde_yaml::from_str(&yaml).unwrap();
+        match parse_proxy(&data, false) {
+            Ok(_) => assert!(enabled, "{feature}"),
+            Err(e) => assert!(!enabled && e.contains(feature), "{feature}: {e}"),
+        }
+    }
 }

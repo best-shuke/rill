@@ -525,6 +525,12 @@ const RAW_SOCKET_PRIMITIVES: &[&str] = &[
 /// removed one forces the entry to be trimmed.
 const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
+        "crates/rill-listener/src/server.rs",
+        "UdpSocket::bind(",
+        1,
+        "inbound fixed-target tunnel or QUIC socket bound to the configured listener address",
+    ),
+    (
         "crates/rill-listener/src/tproxy/mod.rs",
         "TcpSocket::new_v4(",
         1,

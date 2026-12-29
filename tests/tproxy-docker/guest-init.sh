@@ -288,6 +288,26 @@ else
     fail "ext_fw_persists"
 fi
 
+# A named redir listener must recover the original target and propagate
+# IN-NAME without taking ownership of the external firewall.
+sed -e 's/name: ext-tproxy/name: redirect/' -e 's/type: tproxy/type: redir/' \
+    -e '/firewall: false/d' -e 's/MATCH,DIRECT/IN-NAME,redirect,DIRECT/' \
+    /etc/rill-tproxy-ext.yaml > /tmp/rill-redir.yaml
+echo '  - "MATCH,REJECT"' >> /tmp/rill-redir.yaml
+rill -f /tmp/rill-redir.yaml > /tmp/rill-redir.log 2>&1 &
+REDIR_PID=$!
+if wait_log "external firewall management" /tmp/rill-redir.log \
+    && ! rill_table_present \
+    && [ "$(echo HELLO | timeout 5 nc -w 3 10.88.0.1 9999 2>/dev/null)" = "ECHO_RESPONSE" ] \
+    && wait_log "10\.88\.0\.1:9999" /tmp/rill-redir.log; then
+    pass "named_redir_relay"
+else
+    cat /tmp/rill-redir.log
+    fail "named_redir_relay"
+fi
+kill -TERM "$REDIR_PID" 2>/dev/null || true
+wait "$REDIR_PID" || true
+
 # The harness owns the external table — remove it explicitly before the
 # UDP phase: the inet catch-all redirect would race phase 3's ip-family
 # nat output chain on host TCP traffic.

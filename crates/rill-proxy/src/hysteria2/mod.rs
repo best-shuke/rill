@@ -3,10 +3,10 @@ mod client;
 mod config;
 mod driver;
 mod error;
-mod obfs;
-mod proto;
+pub(crate) mod obfs;
+pub(crate) mod proto;
 mod tcp;
-mod tls;
+pub(crate) mod tls;
 mod udp;
 
 pub use client::ReconnectableClient;

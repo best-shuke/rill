@@ -18,6 +18,10 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
+// h2 splits DATA to the peer's negotiated frame size. One submission can
+// cover several wire frames, but never exceed the stream's granted credit.
+const MAX_WRITE: usize = 64 * 1024;
+
 pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> IoStream for T {}
 
@@ -41,7 +45,9 @@ impl super::Connector for H2Connector {
     async fn connect(&self, cancel: CancellationToken) -> io::Result<Box<dyn Connection>> {
         let io = self.0.connect().await?;
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(131_072)
+            // Reduce WINDOW_UPDATE stalls on bulk downloads. Keep aggregate
+            // connection credit at 2 MiB and leave room for other streams.
+            .initial_window_size(1024 * 1024)
             .initial_connection_window_size(2 * 1024 * 1024)
             .max_send_buffer_size(128 * 1024)
             .handshake(io)
@@ -197,7 +203,7 @@ impl AsyncWrite for H2Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        this.send.reserve_capacity(buf.len().min(16 * 1024));
+        this.send.reserve_capacity(buf.len().min(MAX_WRITE));
         let mut capacity = this.send.capacity();
         if capacity == 0 {
             match this.send.poll_capacity(cx) {
@@ -211,7 +217,7 @@ impl AsyncWrite for H2Stream {
                 Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             }
         }
-        let n = capacity.min(buf.len()).min(16 * 1024);
+        let n = capacity.min(buf.len()).min(MAX_WRITE);
         Poll::Ready(
             this.send
                 .send_data(Bytes::copy_from_slice(&buf[..n]), false)

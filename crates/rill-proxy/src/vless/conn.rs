@@ -1,7 +1,7 @@
 //! `VlessConn` — TCP passthrough connection wrapping a transport-layer stream.
 //!
 //! After construction (`new().await`), the VLESS request header has been sent and
-//! the VLESS response header has been read and validated.  Subsequent `AsyncRead`
+//! the first read validates the VLESS response header. Subsequent `AsyncRead`
 //! and `AsyncWrite` calls pass through to the underlying stream directly.
 //!
 //! `VlessPacketConn` is the UDP-over-TCP variant.  Each datagram is framed with
@@ -11,8 +11,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
-use rill_common::{ProxyConn, ProxyPacketConn, Result, RillError};
+use bytes::{Bytes, BytesMut};
+use rill_common::{ProxyConn, Result, RillError};
 use rill_transport::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -63,10 +63,16 @@ impl VlessConn {
         addr: &VlessAddr,
     ) -> Result<Self> {
         // Write the VLESS request header.
-        let mut buf = BytesMut::new();
-        encode_request(&mut buf, uuid_bytes, flow, cmd, dst_port, addr);
+        // Fixed fields (22), optional Vision addon (18), and at most
+        // one length octet plus 255 domain bytes. Avoid growing a BytesMut
+        // several times for every plain TCP or UDP handshake.
+        let mut storage = [0u8; 22 + 18 + 256];
+        let mut tail = &mut storage[..];
+        encode_request(&mut tail, uuid_bytes, flow, cmd, dst_port, addr);
+        let remaining = tail.len();
+        let buf = &storage[..storage.len() - remaining];
         tracing::debug!("VLESS: writing {} byte request header", buf.len());
-        stream.write_all(&buf).await.map_err(RillError::Io)?;
+        stream.write_all(buf).await.map_err(RillError::Io)?;
         stream.flush().await.map_err(RillError::Io)?;
         tracing::debug!("VLESS: request header sent, response will be read lazily");
 
@@ -333,269 +339,17 @@ impl ProxyConn for VlessConn {}
 
 // ─── VlessPacketConn (UDP-over-TCP) ──────────────────────────────────────────
 
-/// A VLESS UDP connection over TCP.
-///
-/// Each datagram is framed as `u16_be(length) + data`.  The VLESS request
-/// header (cmd=0x02) is sent on construction; the response header is
-/// consumed **lazily** on the first read — xray/sing-vmess only write it
-/// together with the first reply datagram, so eager consumption during
-/// construction would deadlock (server waits for the first datagram before
-/// answering, client waits for the answer before sending it).
-///
-/// The stream is split into independent read/write halves, each behind its
-/// own `Mutex`, so a `read_packet` parked waiting for a server datagram never
-/// blocks `write_packet` on the same connection (issue #278). The tunnel
-/// drives the two directions from separate tasks; with a single stream-wide
-/// lock any flow needing interleaved sends while a recv is pending (QUIC,
-/// WireGuard, games) stalled after the first packet.
-///
-/// The read side cannot desync: `VlessUdpReader` owns its progress. The
-/// write side can — a `write_packet` future dropped mid-`write_all` has a
-/// frame prefix on the wire and the peer parses the next frame's header as
-/// payload — so an incomplete write poisons the conn and every later op
-/// fails fast (issue #514).
-pub struct VlessPacketConn {
-    reader: tokio::sync::Mutex<VlessUdpReader>,
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn Stream>>>,
-    poisoned: std::sync::atomic::AtomicBool,
-}
-
-/// Cancel-safe UDP reader.  The response header, the per-datagram length
-/// prefix and the payload all persist their read progress across dropped
-/// `read_packet` futures — a lost half-read would desynchronise the
-/// UDP-over-TCP framing forever (callers may still cancel a read by
-/// dropping the future, e.g. task abort).
-struct VlessUdpReader {
-    stream: tokio::io::ReadHalf<Box<dyn Stream>>,
-    /// VLESS response header `[version][addon_length]`; `hdr_pos < 2`
-    /// means the response phase is still active.
-    hdr: [u8; 2],
-    hdr_pos: usize,
-    /// True once the response header (and any addon bytes) were consumed.
-    header_done: bool,
-    /// Per-datagram length prefix, big-endian.
-    len: [u8; 2],
-    len_pos: usize,
-    /// Datagram payload (or the response addon bytes mid-discard).
-    payload: Vec<u8>,
-    payload_pos: usize,
-}
-
-impl VlessUdpReader {
-    fn new(stream: tokio::io::ReadHalf<Box<dyn Stream>>) -> Self {
-        Self {
-            stream,
-            hdr: [0; 2],
-            hdr_pos: 0,
-            header_done: false,
-            len: [0; 2],
-            len_pos: 0,
-            payload: Vec::new(),
-            payload_pos: 0,
-        }
-    }
-
-    /// Reset the per-datagram state for the next packet (the response
-    /// header is read exactly once and stays consumed).
-    fn reset_datagram(&mut self) {
-        self.len_pos = 0;
-        self.payload.clear();
-        self.payload_pos = 0;
-    }
-
-    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<(usize, std::net::SocketAddr)> {
-        use tokio::io::AsyncReadExt;
-        // Phase 1: response header [version][addon_length], consumed
-        // lazily on the first read (it rides with the first reply
-        // datagram).  Progress persists so a cancelled read resumes
-        // instead of shifting the stream by the lost bytes.
-        if !self.header_done {
-            while self.hdr_pos < self.hdr.len() {
-                let n = self
-                    .stream
-                    .read(&mut self.hdr[self.hdr_pos..])
-                    .await
-                    .map_err(RillError::Io)?;
-                if n == 0 {
-                    return Err(RillError::Proxy(
-                        "vless: server closed after header — check UUID and server config".into(),
-                    ));
-                }
-                self.hdr_pos += n;
-            }
-            let version = self.hdr[0];
-            let addon_length = self.hdr[1] as usize;
-            if version != 0x00 {
-                // upstream: closes silently. NOT silent — we surface the reason.
-                tracing::warn!(
-                    version = %format!("{:#04x}", version),
-                    "vless: response version mismatch (expected 0x00) — \
-                     check UUID and whether a TLS layer is required"
-                );
-                return Err(RillError::Proxy(format!(
-                    "vless: version mismatch: expected 0x00, got {version:#04x}"
-                )));
-            }
-            if addon_length > 0 {
-                // Discard the addon bytes (UDP sends none; keep the same
-                // tolerance as the TCP path) with persistent progress.
-                // Only reset when the size changes: a cancelled
-                // `read_packet` future re-enters here with `header_done`
-                // still false, and resetting `payload_pos` to 0 would
-                // re-read `addon_length` bytes, eating the head of the
-                // first datagram and desyncing the UDP framing.
-                if self.payload.len() != addon_length {
-                    self.payload.resize(addon_length, 0);
-                    self.payload_pos = 0;
-                }
-                while self.payload_pos < self.payload.len() {
-                    let n = self
-                        .stream
-                        .read(&mut self.payload[self.payload_pos..])
-                        .await
-                        .map_err(RillError::Io)?;
-                    if n == 0 {
-                        return Err(RillError::Proxy(
-                            "vless: server closed mid response-header addon".into(),
-                        ));
-                    }
-                    self.payload_pos += n;
-                }
-                self.payload.clear();
-                self.payload_pos = 0;
-            }
-            self.header_done = true;
-        }
-        // Phase 2: per-datagram `u16_be(len)`.
-        while self.len_pos < self.len.len() {
-            let n = self
-                .stream
-                .read(&mut self.len[self.len_pos..])
-                .await
-                .map_err(RillError::Io)?;
-            if n == 0 {
-                return Err(RillError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "vless: EOF while reading UDP packet length",
-                )));
-            }
-            self.len_pos += n;
-        }
-        // Phase 3: payload (sized once per datagram; partial progress
-        // survives cancellation).
-        if self.payload.is_empty() && self.payload_pos == 0 {
-            self.payload
-                .resize(u16::from_be_bytes(self.len) as usize, 0);
-        }
-        while self.payload_pos < self.payload.len() {
-            let n = self
-                .stream
-                .read(&mut self.payload[self.payload_pos..])
-                .await
-                .map_err(RillError::Io)?;
-            if n == 0 {
-                return Err(RillError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "vless: EOF while reading UDP packet payload",
-                )));
-            }
-            self.payload_pos += n;
-        }
-        let packet_len = self.payload.len();
-        if packet_len > buf.len() {
-            // The oversized payload was fully drained into the internal
-            // buffer, so the stream framing stays aligned for the next
-            // read — surface the error only after the drain.
-            self.reset_datagram();
-            return Err(RillError::Proxy(format!(
-                "vless: UDP packet ({packet_len} bytes) exceeds read buffer ({} bytes)",
-                buf.len()
-            )));
-        }
-        buf[..packet_len].copy_from_slice(&self.payload);
-        self.reset_datagram();
-        // Return a placeholder source address (connection-oriented
-        // UDP-over-TCP has no per-datagram source addr).
-        let placeholder: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-        Ok((packet_len, placeholder))
-    }
-}
+pub(crate) type VlessPacketConn = crate::framed_udp::FramedUdp<VlessConn>;
 
 impl VlessPacketConn {
-    /// Create a UDP-over-TCP VLESS connection.
     pub async fn new(
-        mut stream: Box<dyn Stream>,
+        stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
-        // Write request header with Cmd::Udp.
-        let mut buf = BytesMut::new();
-        encode_request(&mut buf, uuid_bytes, None, Cmd::Udp, dst_port, addr);
-        stream.write_all(&buf).await.map_err(RillError::Io)?;
-        stream.flush().await.map_err(RillError::Io)?;
-
-        let (reader, writer) = tokio::io::split(stream);
-        Ok(Self {
-            reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader)),
-            writer: tokio::sync::Mutex::new(writer),
-            poisoned: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl ProxyPacketConn for VlessPacketConn {
-    /// Write a UDP packet as `u16_be(len) + data`.
-    async fn write_packet(&self, buf: &[u8], _addr: &std::net::SocketAddr) -> Result<usize> {
-        crate::check_not_desynced(&self.poisoned)?;
-        // A `buf.len() > u16::MAX` cast would wrap the length field and
-        // permanently desync the stream framing — reject like the trojan,
-        // mux, anytls and snell datagram writers already do.
-        if buf.len() > u16::MAX as usize {
-            return Err(RillError::Proxy(format!(
-                "vless udp: datagram {}B exceeds u16 frame limit",
-                buf.len()
-            )));
-        }
-        let mut writer = self.writer.lock().await;
-        // Re-check after the lock: a write parked behind one cancelled
-        // mid-frame must not append after the torn frame.
-        crate::check_not_desynced(&self.poisoned)?;
-        let mut frame = BytesMut::with_capacity(2 + buf.len());
-        frame.put_u16(buf.len() as u16);
-        frame.put_slice(buf);
-        let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(RillError::Io)?;
-        // Fully buffered once `write_all` returns; a cancelled `flush`
-        // cannot tear framing, so it runs unguarded.
-        guard.complete = true;
-        writer.flush().await.map_err(RillError::Io)?;
-        Ok(buf.len())
-    }
-
-    /// Read a UDP packet: consume `u16_be(len)` then `len` bytes.  The
-    /// VLESS response header is consumed lazily on the first read (it rides
-    /// with the first reply datagram).  All progress is persistent, so a
-    /// cancelled future resumes from where it stopped.
-    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, std::net::SocketAddr)> {
-        // No post-lock re-check needed: this reader never loses bytes, so
-        // the poison can only come from the write side — and a conn with a
-        // torn uplink is dead regardless of what the peer still sends.
-        crate::check_not_desynced(&self.poisoned)?;
-        let mut reader = self.reader.lock().await;
-        reader.read_packet(buf).await
-    }
-
-    fn local_addr(&self) -> Result<std::net::SocketAddr> {
-        Err(RillError::NotSupported(
-            "VlessPacketConn has no local UDP addr (UDP-over-TCP)".into(),
-        ))
-    }
-
-    fn close(&self) -> Result<()> {
-        // Stream closes when VlessPacketConn is dropped.
-        Ok(())
+        let conn = VlessConn::new(stream, uuid_bytes, None, Cmd::Udp, dst_port, addr).await?;
+        Ok(Self::from_stream(conn, None))
     }
 }
 
@@ -604,6 +358,7 @@ impl ProxyPacketConn for VlessPacketConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rill_common::ProxyPacketConn;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
@@ -1053,7 +808,8 @@ mod tests {
         let dst = "8.8.8.8:53".parse().unwrap();
         conn.write_packet(b"ping", &dst).await.unwrap();
         let mut buf = [0u8; 8];
-        let (n, _src) = conn.read_packet(&mut buf).await.unwrap();
+        let (n, src) = conn.read_packet(&mut buf).await.unwrap();
+        assert_eq!(src, dst);
         assert_eq!(&buf[..n], b"ping");
     }
 
@@ -1222,7 +978,7 @@ mod tests {
     }
 
     /// Response version mismatch → hard error naming the problem (the
-    /// shared decode_response behavior, now owned by the UDP reader).
+    /// shared VlessConn response parser handles TCP and UDP).
     #[tokio::test]
     async fn udp_response_version_mismatch_errors() {
         let (client, mut server) = duplex(1024);

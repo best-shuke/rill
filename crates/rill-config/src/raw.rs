@@ -323,6 +323,11 @@ impl HostsValue {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawTun {
+    /// Canonical representation of the single named device after YAML ingestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
     /// Master switch; the listener is spawned only when true.
     #[serde(default)]
     pub enable: bool,
@@ -429,6 +434,10 @@ pub struct RawListener {
     /// other mihomo inbounds (vmess, tuic, …) shape their users differently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub users: Option<serde_yaml::Value>,
+
+    // Retain protocol-specific fields for the named listener parser.
+    #[serde(flatten)]
+    pub options: std::collections::BTreeMap<String, serde_yaml::Value>,
 
     // ── shadowsocks-listener fields (only meaningful when `type: shadowsocks`) ──
     pub cipher: Option<String>,

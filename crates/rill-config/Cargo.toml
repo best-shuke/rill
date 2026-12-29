@@ -9,9 +9,24 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+zerotier = ["rill-proxy/zerotier"]
+easytier = ["rill-proxy/easytier"]
+openvpn = ["rill-proxy/openvpn"]
+sudoku = ["rill-proxy/sudoku"]
+mieru = ["rill-proxy/mieru"]
+tailscale = ["rill-proxy/tailscale"]
+shadowquic = ["rill-proxy/shadowquic"]
+masque = ["rill-proxy/masque"]
+wireguard = ["rill-proxy/wireguard"]
+ssr = ["rill-proxy/ssr"]
+hysteria = ["tuic","rill-proxy/hysteria"]
+tuic = ["hysteria2", "rill-proxy/tuic"]
+ssh = ["rill-proxy/ssh"]
+naive = ["rill-proxy/naive"]
+gost-relay = ["rill-proxy/gost-relay"]
 # XPro/1 is opt-in and excluded from full.
 xpro = ["rill-proxy/xpro"]
-default = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun"]
+default = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "sudoku", "mieru", "ssr", "hysteria", "tuic", "naive", "gost-relay", "snell", "hysteria2", "mux", "kcptun"]
 ss = ["rill-proxy/ss"]
 trojan = ["rill-proxy/trojan"]
 # `rill-transport/reality` rides along with vless: `reality-opts` is only

@@ -32,6 +32,7 @@ pub enum RuleType {
     IpAsn,
     SrcIpAsn,
     SubRule,
+    RematchName,
     InName,
     InType,
     InUser,
@@ -72,6 +73,7 @@ impl RuleType {
             RuleType::IpAsn => "IP-ASN",
             RuleType::SrcIpAsn => "SRC-IP-ASN",
             RuleType::SubRule => "SUB-RULE",
+            RuleType::RematchName => "REMATCH-NAME",
             RuleType::InName => "IN-NAME",
             RuleType::InType => "IN-TYPE",
             RuleType::InUser => "IN-USER",
@@ -114,6 +116,7 @@ impl fmt::Display for RuleType {
             RuleType::IpAsn => write!(f, "IP-ASN"),
             RuleType::SrcIpAsn => write!(f, "SRC-IP-ASN"),
             RuleType::SubRule => write!(f, "SUB-RULE"),
+            RuleType::RematchName => write!(f, "REMATCH-NAME"),
             RuleType::InName => write!(f, "IN-NAME"),
             RuleType::InType => write!(f, "IN-TYPE"),
             RuleType::InUser => write!(f, "IN-USER"),
@@ -126,11 +129,19 @@ impl fmt::Display for RuleType {
 /// platform-specific `find_process` closure, but process lookup is now
 /// performed once per dispatch in the tunnel match engine (which populates
 /// `Metadata.process` / `process_path` / `uid` before rule iteration). The
-/// struct is kept as an empty marker so the `Rule` trait signature can grow
-/// future per-match context (e.g. shared regex cache) without touching every
-/// call site again.
+/// rematch label lives only for this rule scan, outside per-flow Metadata.
 #[derive(Default)]
-pub struct RuleMatchHelper;
+pub struct RuleMatchHelper {
+    pub rematch_name: smol_str::SmolStr,
+}
+/// Preserve the original unit-struct expression for ordinary rule scans.
+#[allow(
+    non_upper_case_globals,
+    reason = "source compatibility with the unit struct constructor"
+)]
+pub const RuleMatchHelper: RuleMatchHelper = RuleMatchHelper {
+    rematch_name: smol_str::SmolStr::new_static(""),
+};
 
 /// Match-time verdict for a matched rule's target adapter (issue #533).
 /// Mirrors the checks upstream's `match()` loop applies between

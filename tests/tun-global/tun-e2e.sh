@@ -9,7 +9,7 @@
 #   rt-net   the "internet": echo :7000 and DNS on 10.10.9.9, an excluded
 #            server 10.10.8.8, IPv6 server fd00:9::9
 #
-# usage: cargo build --bin rill && sudo bash tests/tun-global/tun-e2e.sh target/debug/rill
+# usage: cargo build --bin rill && sudo bash tests/tun-global/tun-e2e.sh target/debug/rill [--named]
 set -uo pipefail
 RILL=$(readlink -f "$1")
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -72,18 +72,35 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   nameserver: [10.10.9.9]
-tun:
-  route-exclude-address: [10.10.8.0/24]
-  enable: true
-  device: FlowBar
-  auto-route: true
-  auto-detect-interface: true
-  stack: mixed
-  dns-hijack: [any:53, tcp://any:53]
-  strict-route: true
-rules:
-  - MATCH,DIRECT
 EOF
+if [[ ${2:-} == --named ]]; then
+    cat >> "$WORK/config.yaml" <<'EOF'
+listeners:
+  - name: office
+    type: tun
+EOF
+else
+    cat >> "$WORK/config.yaml" <<'EOF'
+tun:
+    enable: true
+EOF
+fi
+cat >> "$WORK/config.yaml" <<'EOF'
+    route-exclude-address: [10.10.8.0/24]
+    device: FlowBar
+    auto-route: true
+    auto-detect-interface: true
+    stack: mixed
+    dns-hijack: [any:53, tcp://any:53]
+    strict-route: true
+rules:
+EOF
+if [[ ${2:-} == --named ]]; then
+    # Only the named ingress should reach the echo service.
+    printf '%s\n' '  - IN-NAME,office,DIRECT' '  - MATCH,REJECT' >> "$WORK/config.yaml"
+else
+    echo '  - MATCH,DIRECT' >> "$WORK/config.yaml"
+fi
 $H "$RILL" -d "$WORK/home" -f "$WORK/config.yaml" > "$WORK/rill.log" 2>&1 &
 RILL_PID=$!
 API="curl -s -m 3 -H Authorization:Bearer\ s http://127.0.0.1:19090"

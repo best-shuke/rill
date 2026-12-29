@@ -2631,7 +2631,7 @@ async fn spawn_tun_from_raw(
     let mut listener = TunListener::new(
         tunnel.clone(),
         crate::tun_config_to_listener_config(&tun_cfg),
-        "rill-tun".to_string(),
+        tun_cfg.listener_name.clone(),
     )
     .with_readiness_signal(ready_tx);
     if let Some(binding) = binding {

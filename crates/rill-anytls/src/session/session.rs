@@ -311,6 +311,9 @@ impl Session {
             is_client = self.is_client,
             "[Session] recv_loop started"
         );
+        // Only this loop decodes the TLS byte stream. Retain the read
+        // half across frames, independently of the session writer.
+        let mut reader = self.reader.lock().await;
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::with_capacity(8192);
         let mut iteration = 0u64;
@@ -327,18 +330,14 @@ impl Session {
                 break;
             }
 
-            // Read data from connection
-            tracing::trace!(
-                session_id = session_id,
-                "[Session] recv_loop: Acquiring reader lock (iteration {})",
-                iteration
-            );
-            let mut reader = self.reader.lock().await;
-            tracing::trace!(
-                session_id = session_id,
-                "[Session] recv_loop: Reader lock acquired, calling read_buf (iteration {})",
-                iteration
-            );
+            // A split frame can leave a tiny allocation tail. Make room
+            // for a header and a normal read instead of repeatedly asking
+            // TLS for a few bytes. The decoder reserves larger payloads.
+            if buffer.len() < crate::protocol::HEADER_OVERHEAD_SIZE
+                && buffer.capacity() - buffer.len() < 1024
+            {
+                buffer.reserve(8192);
+            }
             let n = match reader.read_buf(&mut buffer).await {
                 Ok(n) => {
                     tracing::trace!(
@@ -373,13 +372,6 @@ impl Session {
                     }
                 }
             };
-            drop(reader);
-            tracing::trace!(
-                session_id = session_id,
-                "[Session] recv_loop: Reader lock released (iteration {})",
-                iteration
-            );
-
             if n == 0 {
                 // Connection closed
                 tracing::debug!(
@@ -490,7 +482,7 @@ impl Session {
                         frame.stream_id,
                         data_len
                     );
-                    match tx.send(frame.data.clone()) {
+                    match tx.send(frame.data) {
                         Ok(_) => {
                             tracing::debug!(
                                 session_id = session_id,
@@ -1018,13 +1010,11 @@ impl Session {
             buffer.len()
         );
 
-        // Check if buffering
+        self.write_encoded(buffer).await
+    }
+
+    async fn write_encoded(&self, mut buffer: BytesMut) -> Result<()> {
         if self.buffering.load(std::sync::atomic::Ordering::Relaxed) {
-            tracing::trace!(
-                "[Session] write_frame: Buffering frame cmd={:?}, stream_id={}",
-                frame_cmd,
-                frame_stream_id
-            );
             let mut buf = self.buffer.lock().await;
             let old_len = buf.len();
             buf.extend_from_slice(&buffer);
@@ -1432,6 +1422,11 @@ impl Session {
                             // Hold capacity through the physical write/flush.
                             drop(_permit);
                             (completion, result, fin.then_some(stream_id))
+                        }
+                        WriteRequest::Push { wire, permit } => {
+                            let result = self.write_encoded(wire).await;
+                            drop(permit);
+                            (None, result, None)
                         }
                         WriteRequest::Flush(completion) => {
                             let result = self.flush_inner().await;

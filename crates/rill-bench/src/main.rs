@@ -203,7 +203,20 @@ fn collect_meta(args: &Args) -> results::BenchMeta {
         rustc: cmd_output("rustc", &["--version"]),
         mihomo_version: std::env::var("MIHOMO_VERSION")
             .ok()
-            .filter(|s| !s.is_empty()),
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                args.go_binary
+                    .as_ref()?
+                    .to_str()
+                    .and_then(|b| cmd_output(b, &["-v"]))
+                    .and_then(|v| {
+                        v.lines()
+                            .next()?
+                            .split_whitespace()
+                            .nth(2)
+                            .map(str::to_owned)
+                    })
+            }),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         duration_secs: args.duration,
     }

@@ -1,9 +1,10 @@
 use super::{lock, TunnelStream};
+use crate::trusttunnel_wire::{address, put_address};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -123,8 +124,8 @@ impl Mux {
                 let Some(mux) = weak.upgrade() else {
                     break;
                 };
-                let source = address(&body[..18]);
-                let destination = address(&body[18..36]);
+                let source = address(body[..18].try_into().unwrap());
+                let destination = address(body[18..36].try_into().unwrap());
                 let Some(sender) = lock(&mux.peers).get(&destination).cloned() else {
                     let dropped = mux
                         .dropped_unmatched
@@ -191,6 +192,14 @@ impl Mux {
     /// `local_addr()` convention of the other stream-tunnelled UDP adapters);
     /// only the port carries the per-association identity.
     pub(crate) fn associate(self: &Arc<Self>) -> io::Result<UdpAssociation> {
+        self.register(false)
+    }
+
+    pub(super) fn associate_dedicated(self: &Arc<Self>) -> io::Result<UdpAssociation> {
+        self.register(true)
+    }
+
+    fn register(self: &Arc<Self>, dedicated: bool) -> io::Result<UdpAssociation> {
         let mut peers = lock(&self.peers);
         if self.is_closed() || self.retiring.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -203,7 +212,7 @@ impl Mux {
         // Independent associations may share the same inbound tuple. Give
         // each one a distinct virtual source port for unambiguous dispatch.
         let mut source = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        while source.port() == 0 || peers.contains_key(&source) {
+        while !dedicated && (source.port() == 0 || peers.contains_key(&source)) {
             let port = self.next_port.fetch_add(1, Ordering::Relaxed);
             if port >= 1024 {
                 source.set_port(port);
@@ -300,28 +309,4 @@ impl Drop for UdpAssociation {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn put_address(buffer: &mut BytesMut, address: SocketAddr) {
-    match address.ip() {
-        IpAddr::V4(ip) => {
-            buffer.extend_from_slice(&[0; 12]);
-            buffer.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => buffer.extend_from_slice(&ip.octets()),
-    }
-    buffer.put_u16(address.port());
-}
-// Caller passes an exact 18-byte address slice from the checked header.
-fn address(bytes: &[u8]) -> SocketAddr {
-    // The public wire specification explicitly excludes IPv6 loopback
-    // from the otherwise zero-padded IPv4 representation (§11.2).
-    let ip = if bytes[..12] == [0; 12] && bytes[..16] != Ipv6Addr::LOCALHOST.octets() {
-        IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]))
-    } else {
-        let mut octets = [0; 16];
-        octets.copy_from_slice(&bytes[..16]);
-        IpAddr::V6(Ipv6Addr::from(octets))
-    };
-    SocketAddr::new(ip, u16::from_be_bytes([bytes[16], bytes[17]]))
 }

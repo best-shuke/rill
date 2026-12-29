@@ -33,6 +33,7 @@ pub mod port;
 pub mod process;
 pub mod process_path;
 pub mod process_pattern;
+pub mod rematch_name;
 pub mod rule_set;
 pub mod rule_set_rule;
 pub mod src_geoip;

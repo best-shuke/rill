@@ -1108,34 +1108,18 @@ impl ProxyProvider {
                 // whole feed would let its operator empty the registry on
                 // every refresh — and, for a protocol missing from this
                 // build, stop the daemon from starting at all.
-                Err(e) if proxy_parser::node_is_xpro(raw_map) => {
-                    let label = if raw_name.is_empty() {
-                        "<unnamed>"
-                    } else {
-                        raw_name
-                    };
-                    warn!(provider = %self.name, proxy = label, error = %e, "keeping an unavailable xpro node so nothing can dial past it");
-                    result.push(crate::unavailable_placeholder(
-                        label,
-                        &e,
-                        rill_common::AdapterType::Xpro,
-                    ));
-                }
-                Err(e) if proxy_parser::node_is_trusttunnel(raw_map) => {
-                    let label = if raw_name.is_empty() {
-                        "<unnamed>"
-                    } else {
-                        raw_name
-                    };
-                    warn!(provider = %self.name, proxy = label, error = %e, "keeping an unavailable trusttunnel node so nothing can dial past it");
-                    result.push(crate::unavailable_placeholder(
-                        label,
-                        &e,
-                        rill_common::AdapterType::TrustTunnel,
-                    ));
-                }
                 Err(e) => {
-                    warn!(provider = %self.name, proxy = raw_name, error = %e, "failed to parse proxy");
+                    let Some(kind) = proxy_parser::unavailable_type(raw_map) else {
+                        warn!(provider = %self.name, proxy = raw_name, error = %e, "failed to parse proxy");
+                        continue;
+                    };
+                    let label = if raw_name.is_empty() {
+                        "<unnamed>"
+                    } else {
+                        raw_name
+                    };
+                    warn!(provider = %self.name, proxy = label, error = %e, "keeping unavailable {kind} node bound");
+                    result.push(crate::unavailable_placeholder(label, &e, kind));
                 }
             }
         }

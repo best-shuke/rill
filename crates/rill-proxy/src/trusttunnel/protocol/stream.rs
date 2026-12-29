@@ -56,15 +56,17 @@ impl AsyncWrite for StreamKind {
 /// A proxied stream, holding its connection's pool slot for its lifetime.
 pub struct TunnelStream {
     backend: StreamKind,
-    _lease: Lease,
+    lease: Lease,
 }
 
 impl TunnelStream {
+    pub(super) fn into_dedicated_udp(self) -> io::Result<super::UdpAssociation> {
+        let session = std::sync::Arc::clone(&self.lease.0);
+        super::udp::Mux::new(self, &session.cancel, &session.retiring).associate_dedicated()
+    }
+
     pub(crate) fn new(backend: StreamKind, lease: Lease) -> Self {
-        Self {
-            backend,
-            _lease: lease,
-        }
+        Self { backend, lease }
     }
 }
 

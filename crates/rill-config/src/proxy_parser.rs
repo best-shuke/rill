@@ -17,6 +17,1019 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(any(feature = "wireguard", feature = "masque"))]
+fn tunnel_ips(
+    config: &HashMap<String, serde_yaml::Value>,
+) -> std::result::Result<Vec<std::net::IpAddr>, String> {
+    let mut ips = Vec::new();
+    for k in ["ip", "ipv6"] {
+        if let Some(value) = config.get(k) {
+            let s = value.as_str().ok_or("IP tunnel: invalid address")?;
+            let ip = if s.contains('/') {
+                s.parse::<ipnet::IpNet>()
+                    .map_err(|_| "IP tunnel: invalid CIDR")?
+                    .addr()
+            } else {
+                s.parse().map_err(|_| "IP tunnel: invalid address")?
+            };
+            if ip.is_ipv4() != (k == "ip") {
+                return Err("IP tunnel: wrong address family".into());
+            }
+            ips.push(ip);
+        }
+    }
+
+    Ok(ips)
+}
+
+#[cfg(feature = "masque")]
+fn parse_masque(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rill_proxy::masque::{Masque, Options};
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("masque: invalid {k}"))
+        })
+    };
+    let number = |k: &str, default| {
+        config.get(k).map_or(Ok(default), |v| {
+            v.as_u64()
+                .filter(|n| *n <= 86400)
+                .ok_or_else(|| format!("masque: invalid {k}"))
+        })
+    };
+    let flag = |k: &str| {
+        config.get(k).map_or(Ok(false), |v| {
+            v.as_bool().ok_or_else(|| format!("masque: invalid {k}"))
+        })
+    };
+    if flag("remote-dns-resolve")? || config.contains_key("dns") || config.contains_key("ip-stack")
+    {
+        return Err("masque: unsupported DNS or IP stack options".into());
+    }
+    let h2 = match text("network")? {
+        "h2" => true,
+        "" | "h3" => false,
+        _ => return Err("masque: unsupported network".into()),
+    };
+    if !h2 {
+        reject_unthreaded_dialer(name, "masque", dialer)?;
+    }
+    let o = Options {
+        server: text("server")?.into(),
+        port: required_port(config, "masque")?,
+        sni: match text("sni")? {
+            "" => "consumer-masque.cloudflareclient.com",
+            s => s,
+        }
+        .into(),
+        uri: match text("uri")? {
+            "" => "https://cloudflareaccess.com",
+            s => s,
+        }
+        .parse()
+        .map_err(|_| "masque: invalid URI")?,
+        ips: tunnel_ips(config)?,
+        mtu: match number("mtu", 1280)? {
+            0 => 1280,
+            n => n as usize,
+        },
+        udp: flag("udp")?,
+        h2,
+        insecure: flag("skip-cert-verify")?,
+        timeout: std::time::Duration::from_secs(match number("handshake-timeout", 10)? {
+            0 => 10,
+            n => n,
+        }),
+    };
+    let private = STANDARD
+        .decode(text("private-key")?)
+        .map_err(|_| "masque: invalid private-key")?;
+    let public = STANDARD
+        .decode(text("public-key")?)
+        .map_err(|_| "masque: invalid public-key")?;
+    let adapter =
+        Masque::new(name, o, &private, &public, Arc::clone(dialer)).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "ssr")]
+fn parse_ssr(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::ssr::{Options, Ssr};
+    let field = |key: &str| {
+        config.get(key).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("ssr: invalid {key}"))
+        })
+    };
+    let opts = Options {
+        server: field("server")?,
+        port: required_port(config, "ssr")?,
+        cipher: field("cipher")?,
+        password: field("password")?,
+        protocol: field("protocol")?,
+        param: field("protocol-param")?,
+        obfs: field("obfs")?,
+        host: field("obfs-param")?,
+        udp: config
+            .get("udp")
+            .map_or(Ok(false), |v| v.as_bool().ok_or("invalid ssr udp"))?,
+    };
+    let adapter = Ssr::new(name, &opts, Arc::clone(dialer)).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "shadowquic")]
+fn parse_shadowquic(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::shadowquic::{Options, ShadowQuic};
+    reject_unthreaded_dialer(name, "shadowquic", dialer)?;
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("shadowquic: invalid {k}"))
+        })
+    };
+    let flag = |k: &str, d| {
+        config.get(k).map_or(Ok(d), |v| {
+            v.as_bool()
+                .ok_or_else(|| format!("shadowquic: invalid {k}"))
+        })
+    };
+    let server = text("server")?;
+    if flag("zero-rtt", false)? || config.contains_key("quic-versions") {
+        return Err("shadowquic: unsupported QUIC options".into());
+    }
+    let o = Options {
+        server: server.into(),
+        port: required_port(config, "shadowquic")?,
+        sni: match text("sni")? {
+            "" => server,
+            s => s,
+        }
+        .into(),
+        username: text("username")?.into(),
+        password: text("password")?.into(),
+        alpn: config
+            .get("alpn")
+            .map(|v| serde_yaml::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| "shadowquic: invalid alpn")?
+            .unwrap_or_default(),
+        stream: flag("udp-over-stream", false)?,
+        udp: flag("udp", true)?,
+    };
+    let adapter = ShadowQuic::new(name, o).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "zerotier")]
+fn parse_zerotier(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    reject_unthreaded_dialer(name, "zerotier", dialer)?;
+    let text = |k: &str| {
+        config
+            .get(k)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("zerotier requires {k}"))
+    };
+    let flag = |k: &str| {
+        config.get(k).map_or(Ok(false), |v| {
+            v.as_bool().ok_or_else(|| format!("zerotier: invalid {k}"))
+        })
+    };
+    if flag("remote-dns-resolve")?
+        || flag("encrypted-hello")?
+        || flag("low-bandwidth")?
+        || [
+            "state-dir",
+            "ip-stack",
+            "physical-mtu",
+            "dns",
+            "primary-port",
+            "secondary-port",
+            "tcp-fallback-mode",
+            "tcp-fallback-relay",
+            "orbit",
+            "remote-trace-target",
+            "remote-trace-level",
+        ]
+        .iter()
+        .any(|k| config.contains_key(*k))
+    {
+        return Err(
+            "zerotier supports static ad hoc networks with a private planet and UDP transport"
+                .into(),
+        );
+    }
+    let mtu = config.get("mtu").map_or(Ok(1280), |v| {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("invalid zerotier mtu")
+    })?;
+    let adapter = rill_proxy::zerotier::ZeroTier::new(
+        name,
+        text("network")?,
+        text("identity-secret")?,
+        text("planet")?,
+        mtu,
+        flag("udp")?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "easytier")]
+fn parse_easytier(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::easytier::{EasyTier, Options};
+    reject_unthreaded_dialer(name, "easytier", dialer)?;
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("easytier: invalid {k}"))
+        })
+    };
+    let flag = |k: &str, d| {
+        config.get(k).map_or(Ok(d), |v| {
+            v.as_bool().ok_or_else(|| format!("easytier: invalid {k}"))
+        })
+    };
+    let list = |k: &str| {
+        config
+            .get(k)
+            .map(|v| serde_yaml::from_value::<Vec<String>>(v.clone()))
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|_| format!("easytier: invalid {k}"))
+    };
+    let listeners = list("listeners")?;
+    if flag("dhcp", false)?
+        || !flag("enable-encryption", true)?
+        || flag("secure-mode", false)?
+        || !flag("disable-p2p", true)?
+        || flag("no-listener", false)? && !listeners.is_empty()
+        || [
+            "local-private-key",
+            "local-public-key",
+            "mapped-listeners",
+            "exit-nodes",
+            "proxy-networks",
+            "state-dir",
+            "encryption-algorithm",
+            "tld-dns-zone",
+        ]
+        .iter()
+        .any(|k| config.contains_key(*k))
+    {
+        return Err("easytier requires static IPv4, encrypted manually configured links and no gateway mode".into());
+    }
+    let opts = Options {
+        network: text("network-name")?.into(),
+        secret: text("network-secret")?.into(),
+        hostname: match text("hostname")? {
+            "" => name,
+            value => value,
+        }
+        .into(),
+        ipv4: text("ipv4")?.into(),
+        peers: list("peers")?,
+        listeners,
+        mtu: config.get("mtu").map_or(Ok(1380), |v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("invalid easytier mtu")
+        })?,
+        udp: flag("udp", false)?,
+        private: flag("private-mode", false)?,
+    };
+    let adapter = EasyTier::new(name, &opts).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "openvpn")]
+fn parse_openvpn(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::openvpn::{OpenVpn, Options};
+    reject_unthreaded_dialer(name, "openvpn", dialer)?;
+    let text = |k: &str, d: &str| {
+        config.get(k).map_or_else(
+            || Ok(d.to_owned()),
+            |v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("openvpn: invalid {k}"))
+            },
+        )
+    };
+    let number = |k: &str, d| {
+        config.get(k).map_or(Ok(d), |v| {
+            v.as_u64()
+                .filter(|x| *x <= rill_common::MAX_DURATION_SECS)
+                .ok_or_else(|| format!("openvpn: invalid {k}"))
+        })
+    };
+    let seconds = |k: &str, d| number(k, d).map(std::time::Duration::from_secs);
+    if [
+        "tls-auth",
+        "key-direction",
+        "tls-crypt",
+        "tls-crypt-v2",
+        "peer-info",
+        "tran-window",
+        "dns",
+        "data-ciphers-fallback",
+    ]
+    .iter()
+    .any(|k| config.contains_key(*k))
+        || text("dev", "tun")? != "tun"
+        || !matches!(text("comp-lzo", "no")?.as_str(), "" | "no")
+        || config
+            .get("remote-dns-resolve")
+            .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return Err("unsupported openvpn control, network or compression option".into());
+    }
+    let tcp = match text("proto", "udp")?.as_str() {
+        "tcp" | "tcp4" | "tcp-client" | "tcp4-client" => true,
+        "udp" | "udp4" => false,
+        _ => return Err("invalid openvpn proto".into()),
+    };
+    let ciphers = config
+        .get("data-ciphers")
+        .map(|v| serde_yaml::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| "invalid data-ciphers")?
+        .unwrap_or(vec![text("cipher", "AES-128-GCM")?]);
+    let opts = Options {
+        host: text("server", "")?,
+        port: required_port(config, "openvpn")?,
+        tcp,
+        udp: config
+            .get("udp")
+            .map_or(Ok(false), |v| v.as_bool().ok_or("invalid openvpn udp"))?,
+        ca: text("ca", "")?,
+        cert: text("cert", "")?,
+        key: text("key", "")?,
+        username: text("username", "")?,
+        password: text("password", "")?,
+        ciphers,
+        auth: text("auth", "SHA256")?,
+        mtu: number("mtu", 1500)? as usize,
+        ping: seconds("ping", 10)?,
+        restart: seconds("ping-restart", 60)?,
+        timeout: seconds("handshake-timeout", 20)?,
+    };
+    let adapter =
+        OpenVpn::new(name, opts).map_err(|_| "invalid openvpn endpoint, cipher or PEM identity")?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "sudoku")]
+fn parse_sudoku(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::sudoku::{Settings, Sudoku};
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("sudoku: invalid {k}"))
+        })
+    };
+    let flag = |k: &str, d| {
+        config.get(k).map_or(Ok(d), |v| {
+            v.as_bool().ok_or_else(|| format!("sudoku: invalid {k}"))
+        })
+    };
+    if !flag("enable-pure-downlink", true)?
+        || !matches!(text("multiplex")?, "" | "off")
+        || !matches!(text("http-mask-mode")?, "" | "legacy")
+        || config
+            .get("padding-rate")
+            .is_some_and(|v| v.as_f64() != Some(0.0))
+        || [
+            "server-key",
+            "custom-table",
+            "custom-tables",
+            "httpmask",
+            "http-mask-host",
+            "http-mask-tls",
+            "path-root",
+            "http-mask-multiplex",
+        ]
+        .iter()
+        .any(|k| config.contains_key(*k))
+    {
+        return Err("unsupported sudoku framing or credentials".into());
+    }
+    let aes = match text("aead-method")? {
+        "" | "chacha20-poly1305" => false,
+        "aes-128-gcm" => true,
+        _ => return Err("unsupported sudoku AEAD".into()),
+    };
+    let ascii = match text("table-type")? {
+        "" | "prefer_entropy" | "entropy" => false,
+        "prefer_ascii" | "ascii" => true,
+        _ => return Err("unsupported sudoku table".into()),
+    };
+    let settings = Settings::new(text("key")?, ascii, aes, flag("http-mask", true)?)
+        .map_err(|_| "expected sudoku v1 PSK")?;
+    let adapter = Sudoku::new(
+        name,
+        text("server")?,
+        required_port(config, "sudoku")?,
+        flag("udp", false)?,
+        settings,
+        Arc::clone(dialer),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "mieru")]
+fn parse_mieru(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("mieru: invalid {k}"))
+        })
+    };
+    if text("transport")? != "TCP"
+        || config.contains_key("port-range")
+        || !text("traffic-pattern")?.is_empty()
+        || !matches!(
+            text("handshake-mode")?,
+            "" | "HANDSHAKE_STANDARD" | "HANDSHAKE_DEFAULT"
+        )
+        || !matches!(
+            text("multiplexing")?,
+            "" | "MULTIPLEXING_OFF" | "MULTIPLEXING_DEFAULT"
+        )
+    {
+        return Err("mieru requires one TCP port, standard framing and a single session".into());
+    }
+    let udp = config
+        .get("udp")
+        .map_or(Ok(false), |v| v.as_bool().ok_or("invalid mieru udp"))?;
+    let adapter = rill_proxy::mieru::Mieru::new(
+        name,
+        text("server")?,
+        required_port(config, "mieru")?,
+        text("username")?,
+        text("password")?,
+        udp,
+        Arc::clone(dialer),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "tailscale")]
+fn parse_tailscale(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::tailscale::{Options, Tailscale};
+    reject_unthreaded_dialer(name, "tailscale", dialer)?;
+    let text = |k: &str| {
+        config
+            .get(k)
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("tailscale: invalid {k}"))
+            })
+            .transpose()
+    };
+    if config.get("ephemeral").and_then(serde_yaml::Value::as_bool) != Some(true)
+        || [
+            "state-dir",
+            "exit-node",
+            "exit-node-allow-lan-access",
+            "accept-routes",
+        ]
+        .iter()
+        .any(|k| config.contains_key(*k))
+    {
+        return Err(
+            "tailscale requires ephemeral: true and no state-dir, exit-node or route options"
+                .into(),
+        );
+    }
+    let options = Options {
+        hostname: text("hostname")?,
+        auth: text("auth-key")?.ok_or("tailscale: missing auth-key")?,
+        control: text("control-url")?,
+        tags: config
+            .get("advertise-tags")
+            .map(|v| serde_yaml::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| "tailscale: invalid advertise-tags")?
+            .unwrap_or_default(),
+        udp: config
+            .get("udp")
+            .map_or(Ok(false), |v| v.as_bool().ok_or("tailscale: invalid udp"))?,
+    };
+    let adapter = Tailscale::new(name, options).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+fn parse_rematch(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    reject_unthreaded_dialer(name, "rematch", dialer)?;
+    let target = |k: &str| {
+        config
+            .get(k)
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("rematch: invalid {k}"))
+            })
+            .transpose()
+    };
+    let name_target = target("target-rematch-name")?;
+    let sub_rule = target("target-sub-rule")?;
+    if name_target.is_none() && sub_rule.is_none() {
+        return Err("rematch requires target-rematch-name or target-sub-rule".into());
+    }
+    let action = rill_common::adapter::Rematch {
+        name: name_target,
+        sub_rule,
+        block: Default::default(),
+    };
+    Ok(Arc::new(WrappedProxy::new(Box::new(
+        rill_proxy::rematch::RematchAdapter::new(name, action),
+    ))))
+}
+
+#[cfg(feature = "wireguard")]
+fn parse_wireguard(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rill_proxy::wireguard::{Options, Peer, WireGuard};
+    reject_unthreaded_dialer(name, "wireguard", dialer)?;
+    if ["amnezia-wg-option", "ip-stack", "dns"]
+        .iter()
+        .any(|k| config.contains_key(*k))
+        || config
+            .get("remote-dns-resolve")
+            .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return Err("wireguard: unsupported transport or DNS options".into());
+    }
+    let key = |map: &HashMap<String, serde_yaml::Value>,
+               k: &str|
+     -> std::result::Result<[u8; 32], String> {
+        map.get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| STANDARD.decode(s).ok())
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| format!("wireguard: invalid {k}"))
+    };
+    let ips = tunnel_ips(config)?;
+    let number = |k: &str| {
+        config
+            .get(k)
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or_else(|| format!("wireguard: invalid {k}"))
+            })
+            .transpose()
+    };
+    let parse_peer =
+        |fields: &HashMap<String, serde_yaml::Value>| -> std::result::Result<Peer, String> {
+            let allowed = fields
+                .get("allowed-ips")
+                .map(|v| serde_yaml::from_value::<Vec<String>>(v.clone()))
+                .transpose()
+                .map_err(|_| "wireguard: invalid allowed-ips")?
+                .unwrap_or_default()
+                .iter()
+                .map(|v| v.parse().map_err(|_| "wireguard: invalid allowed-ips"))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if allowed.is_empty()
+                && (config.contains_key("peers") || fields.contains_key("allowed-ips"))
+            {
+                return Err("wireguard: empty allowed-ips".into());
+            }
+            Ok(Peer {
+                public: key(fields, "public-key")?,
+                psk: fields
+                    .contains_key("pre-shared-key")
+                    .then(|| key(fields, "pre-shared-key"))
+                    .transpose()?,
+                allowed,
+                reserved: fields
+                    .get("reserved")
+                    .map(|v| serde_yaml::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|_| "wireguard: invalid reserved")?
+                    .unwrap_or([0; 3]),
+                server: fields
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .ok_or("wireguard: missing server")?
+                    .to_owned(),
+                port: required_port(fields, "wireguard")?,
+            })
+        };
+    let peers = if let Some(list) = config.get("peers") {
+        list.as_sequence()
+            .filter(|seq| !seq.is_empty())
+            .ok_or("wireguard: empty peers")?
+            .iter()
+            .map(|v| {
+                let fields =
+                    serde_yaml::from_value(v.clone()).map_err(|_| "wireguard: invalid peer")?;
+                parse_peer(&fields)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        vec![parse_peer(config)?]
+    };
+    let o = Options {
+        ips,
+        peers,
+        private: key(config, "private-key")?,
+        keepalive: number("persistent-keepalive")?.filter(|n| *n != 0),
+        mtu: usize::from(number("mtu")?.unwrap_or(1408)),
+        udp: config
+            .get("udp")
+            .map_or(Ok(false), |v| v.as_bool().ok_or("wireguard: invalid udp"))?,
+    };
+    Ok(Arc::new(WrappedProxy::new(Box::new(
+        WireGuard::new(name, o).map_err(|e| e.to_string())?,
+    ))))
+}
+
+#[cfg(feature = "tuic")]
+fn parse_quic_proxy(
+    kind: &str,
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::tuic::{Credential, Options, Tuic};
+    reject_unthreaded_dialer(name, kind, dialer)?;
+    let text = |k: &str| {
+        config.get(k).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("tuic: invalid {k}"))
+        })
+    };
+    let flag = |k: &str, d| {
+        config.get(k).map_or(Ok(d), |v| {
+            v.as_bool().ok_or_else(|| format!("tuic: invalid {k}"))
+        })
+    };
+    for k in ["ech-opts", "certificate", "private-key", "ports"] {
+        if config.contains_key(k) {
+            return Err(format!("tuic: unsupported {k}"));
+        }
+    }
+    for k in ["fast-open", "disable-sni", "reduce-rtt"] {
+        if flag(k, false)? {
+            return Err(format!("tuic: unsupported {k}"));
+        }
+    }
+    let host = text("server")?;
+    if host.is_empty() {
+        return Err("tuic: missing server".into());
+    }
+    let server = match text("ip")? {
+        "" => host.into(),
+        ip => ip
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| "tuic: invalid ip")?
+            .to_string(),
+    };
+    let credential = if kind == "hysteria" {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        for key in ["protocol", "obfs-protocol"] {
+            if !matches!(text(key)?, "" | "udp") {
+                return Err("hysteria: only UDP transport supported".into());
+            }
+        }
+        let speed = |key: &str| -> std::result::Result<u64, String> {
+            let v = config
+                .get(&format!("{key}-speed"))
+                .or_else(|| config.get(key));
+            let speed = parse_hy2_bandwidth_field(name, key, v)
+                .map_err(|_| format!("hysteria: invalid {key}"))?;
+            if speed == 0 {
+                return Err(format!("hysteria: {key} must be positive"));
+            }
+            Ok(speed)
+        };
+        let auth = if text("auth")?.is_empty() {
+            text("auth-str")?.as_bytes().to_vec()
+        } else {
+            STANDARD
+                .decode(text("auth")?)
+                .map_err(|_| "hysteria: invalid base64 auth")?
+        };
+        if auth.len() > 65535 {
+            return Err("hysteria: excessive auth length".into());
+        }
+        Credential::Hysteria(rill_proxy::tuic::hysteria::Hello {
+            up: speed("up")?,
+            down: speed("down")?,
+            auth,
+            obfs: text("obfs")?.into(),
+        })
+    } else {
+        match (text("token")?, text("uuid")?, text("password")?) {
+            ("", uuid, pass) if !pass.is_empty() => Credential::V5((
+                parse_uuid_literal(uuid).map_err(|_| "tuic: invalid uuid")?,
+                pass.into(),
+            )),
+            (token, "", "") if !token.is_empty() => Credential::V4(token.into()),
+            _ => return Err("tuic: expected v4 token or v5 uuid and password".into()),
+        }
+    };
+    let stream = match text("udp-relay-mode")? {
+        "" | "native" => false,
+        "quic" if kind == "tuic" => true,
+        _ => return Err("tuic: invalid udp-relay-mode".into()),
+    };
+    let ms = config.get("request-timeout").map_or(Ok(8000), |v| {
+        v.as_u64()
+            .filter(|x| (1..=86400000).contains(x))
+            .ok_or("tuic: invalid request-timeout")
+    })?;
+    let mut alpn: Vec<String> = config
+        .get("alpn")
+        .map(|v| serde_yaml::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| "tuic: invalid alpn")?
+        .unwrap_or_default();
+    if kind == "hysteria" && alpn.is_empty() {
+        alpn.push("hysteria".into());
+    }
+    if alpn.iter().any(|s| s.is_empty() || s.len() > 255) {
+        return Err("tuic: invalid alpn".into());
+    }
+    let options = Options {
+        server,
+        port: required_port(config, kind)?,
+        sni: match text("sni")? {
+            "" => host,
+            s => s,
+        }
+        .into(),
+        pin: text("fingerprint")?.into(),
+        insecure: flag("skip-cert-verify", false)?,
+        alpn,
+        credential,
+        stream,
+        udp: flag("udp", true)?,
+        timeout: std::time::Duration::from_millis(ms),
+    };
+    Ok(Arc::new(WrappedProxy::new(Box::new(
+        Tuic::new(name, options).map_err(|e| e.to_string())?,
+    ))))
+}
+
+#[cfg(feature = "ssh")]
+fn parse_ssh(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::ssh::{Options, Ssh};
+    let text = |field: &str| {
+        config.get(field).map_or(Ok(""), |v| {
+            v.as_str().ok_or_else(|| format!("ssh: invalid {field}"))
+        })
+    };
+    let list = |field: &str| {
+        config.get(field).map_or_else(
+            || Ok(Vec::new()),
+            |v| {
+                serde_yaml::from_value::<Vec<String>>(v.clone())
+                    .map_err(|_| format!("ssh: invalid {field}"))
+            },
+        )
+    };
+    let options = Options {
+        server: text("server")?,
+        port: required_port(config, "ssh")?,
+        username: text("username")?,
+        password: text("password")?,
+        private_key: text("private-key")?,
+        passphrase: text("private-key-passphrase")?,
+        host_keys: list("host-key")?,
+        algorithms: list("host-key-algorithms")?,
+    };
+    let adapter = Ssh::new(name, &options, Arc::clone(dialer)).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "naive")]
+fn parse_naive(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::naive::{Naive, Options};
+    let text = |key: &str| match config.get(key) {
+        None => Ok(""),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| format!("naive: {key} must be a string")),
+    };
+    if !matches!(text("protocol")?, "" | "https" | "h2") {
+        return Err("naive: only HTTPS over HTTP/2 is supported".into());
+    }
+    for key in [
+        "ech-opts",
+        "extra-headers",
+        "insecure-concurrency",
+        "idle-timeout",
+        "tunnel-timeout",
+        "fingerprint",
+        "client-fingerprint",
+        "certificate",
+        "private-key",
+    ] {
+        if config.contains_key(key) {
+            return Err(format!("naive: unsupported {key}"));
+        }
+    }
+    let flag = |key: &str| {
+        config.get(key).map_or(Ok(false), |v| {
+            v.as_bool()
+                .ok_or_else(|| format!("naive: {key} must be boolean"))
+        })
+    };
+    if flag("skip-cert-verify")? {
+        return Err("naive: skip-cert-verify is unsupported, use ca".into());
+    }
+    let version = match config
+        .get("udp-over-tcp-version")
+        .map(serde_yaml::Value::as_u64)
+    {
+        None | Some(Some(0 | 1)) => 1,
+        Some(Some(2)) => 2,
+        _ => return Err("naive: invalid udp-over-tcp-version".into()),
+    };
+    let udp = flag("udp")?;
+    let uot = flag("udp-over-tcp")?;
+    let options = Options {
+        uot: (udp && uot).then_some(version),
+        server: text("server")?,
+        port: required_port(config, "naive")?,
+        sni: text("sni")?,
+        username: text("username")?,
+        password: text("password")?,
+        ca: text("ca")?,
+    };
+    let adapter = Naive::new(name, &options, Arc::clone(dialer)).map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
+#[cfg(feature = "gost-relay")]
+fn parse_gost_relay(
+    name: &str,
+    config: &HashMap<String, serde_yaml::Value>,
+    dialer: &Arc<dyn rill_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    use rill_proxy::gost_relay::{GostRelay, Options};
+    use rill_transport::{
+        tls::{ClientCert, TlsConfig, TlsLayer},
+        ws::{WsConfig, WsLayer},
+    };
+    use serde::Deserialize;
+
+    let text = |key: &str| match config.get(key) {
+        None => Ok(""),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| format!("gost-relay: {key} must be a string")),
+    };
+    let flag = |key: &str| match config.get(key) {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("gost-relay: {key} must be boolean")),
+    };
+    let port = required_port(config, "gost-relay")?;
+    let server = text("server")?;
+    let options = Options {
+        username: text("username")?,
+        password: text("password")?,
+        forward: flag("forward")?,
+        udp: flag("udp")?,
+        mux: flag("mux")?,
+    };
+    let ws = flag("ws")?;
+    let mut chain = rill_proxy::TransportChain::empty();
+    let mut host = server.to_owned();
+    let mut ws_cfg = WsConfig::default();
+    if ws {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct WsOpts {
+            path: String,
+            headers: HashMap<String, String>,
+        }
+        let opts = config
+            .get("ws-opts")
+            .map(WsOpts::deserialize)
+            .transpose()
+            .map_err(|_| "gost-relay: invalid ws-opts path or headers")?
+            .unwrap_or_default();
+        ws_cfg.path = if opts.path.is_empty() {
+            "/ws".into()
+        } else {
+            opts.path
+        };
+        let mut has_host = false;
+        for (key, value) in opts.headers {
+            if key.eq_ignore_ascii_case("host") {
+                if has_host || value.is_empty() {
+                    return Err("gost-relay: duplicate or empty Host".into());
+                }
+                host = value;
+                has_host = true;
+            } else {
+                ws_cfg.extra_headers.push((key, value));
+            }
+        }
+        ws_cfg.host_header = Some(host.clone());
+    }
+    let cert = text("certificate")?;
+    let key = text("private-key")?;
+    let pin = text("fingerprint")?;
+    if flag("tls")? {
+        let sni = text("sni")?;
+        let mut tls = TlsConfig::new(if sni.is_empty() { &host } else { sni });
+        if ws {
+            tls.alpn = vec!["http/1.1".into()];
+        }
+        tls.skip_cert_verify = flag("skip-cert-verify")?;
+        let verify = text("name-cert-verify")?;
+        tls.verify_name = (!verify.is_empty()).then(|| verify.to_owned());
+        let fp = text("client-fingerprint")?;
+        tls.fingerprint = (!fp.is_empty()).then(|| fp.to_owned());
+        if !pin.is_empty() {
+            tls.cert_pin =
+                Some(rill_proxy::gost_relay::certificate_pin(pin).map_err(|e| e.to_string())?);
+        }
+        if !cert.is_empty() || !key.is_empty() {
+            // A remote provider must not select a private key on the host.
+            if !cert.starts_with("-----BEGIN CERTIFICATE-----") || !key.starts_with("-----BEGIN ") {
+                return Err("gost-relay: certificate and private-key require inline PEM".into());
+            }
+            tls.client_cert = Some(ClientCert {
+                cert_pem: cert.as_bytes().to_vec(),
+                key_pem: key.as_bytes().to_vec(),
+            });
+        }
+        chain.push(Box::new(
+            TlsLayer::new(&tls).map_err(|e| format!("gost-relay: {e}"))?,
+        ));
+    } else if !cert.is_empty() || !key.is_empty() || !pin.is_empty() {
+        return Err("gost-relay: certificate, private-key and fingerprint require TLS".into());
+    }
+    if ws {
+        chain.push(Box::new(
+            WsLayer::new(ws_cfg).map_err(|e| format!("gost-relay: {e}"))?,
+        ));
+    }
+    let adapter = GostRelay::new(name, server, port, &options, chain, Arc::clone(dialer))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+}
+
 fn required_port(
     config: &HashMap<String, serde_yaml::Value>,
     context: &str,
@@ -45,6 +1058,9 @@ impl WrappedProxy {
 
 #[async_trait]
 impl ProxyAdapter for WrappedProxy {
+    fn rematch(&self) -> Option<&rill_common::adapter::Rematch> {
+        self.adapter.rematch()
+    }
     fn name(&self) -> &str {
         self.adapter.name()
     }
@@ -126,11 +1142,48 @@ pub(crate) fn node_is_xpro(config: &HashMap<String, serde_yaml::Value>) -> bool 
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("xpro"))
 }
 
-pub(crate) fn node_is_trusttunnel(config: &HashMap<String, serde_yaml::Value>) -> bool {
-    config
-        .get("type")
-        .and_then(serde_yaml::Value::as_str)
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("trusttunnel"))
+/// Keep a failed node bound in both static configs and refreshed providers.
+pub(crate) fn unavailable_type(config: &HashMap<String, serde_yaml::Value>) -> Option<AdapterType> {
+    let kind = config.get("type")?.as_str()?.trim();
+    if kind.eq_ignore_ascii_case("zerotier") {
+        Some(AdapterType::ZeroTier)
+    } else if kind.eq_ignore_ascii_case("easytier") {
+        Some(AdapterType::EasyTier)
+    } else if kind.eq_ignore_ascii_case("openvpn") {
+        Some(AdapterType::OpenVpn)
+    } else if kind.eq_ignore_ascii_case("sudoku") {
+        Some(AdapterType::Sudoku)
+    } else if kind.eq_ignore_ascii_case("mieru") {
+        Some(AdapterType::Mieru)
+    } else if kind.eq_ignore_ascii_case("tailscale") {
+        Some(AdapterType::Tailscale)
+    } else if kind.eq_ignore_ascii_case("shadowquic") {
+        Some(AdapterType::ShadowQuic)
+    } else if kind.eq_ignore_ascii_case("masque") {
+        Some(AdapterType::Masque)
+    } else if kind.eq_ignore_ascii_case("wireguard") {
+        Some(AdapterType::WireGuard)
+    } else if kind.eq_ignore_ascii_case("ssr") {
+        Some(AdapterType::ShadowsocksR)
+    } else if kind.eq_ignore_ascii_case("rematch") {
+        Some(AdapterType::Rematch)
+    } else if kind.eq_ignore_ascii_case("hysteria") {
+        Some(AdapterType::Hysteria)
+    } else if kind.eq_ignore_ascii_case("tuic") {
+        Some(AdapterType::Tuic)
+    } else if kind.eq_ignore_ascii_case("ssh") {
+        Some(AdapterType::Ssh)
+    } else if kind.eq_ignore_ascii_case("trusttunnel") {
+        Some(AdapterType::TrustTunnel)
+    } else if kind.eq_ignore_ascii_case("naive") {
+        Some(AdapterType::Naive)
+    } else if kind.eq_ignore_ascii_case("gost-relay") {
+        Some(AdapterType::GostRelay)
+    } else if kind.eq_ignore_ascii_case("xpro") {
+        Some(AdapterType::Xpro)
+    } else {
+        None
+    }
 }
 
 /// Whether `config` describes an `ss` node whose `plugin:` names an external
@@ -346,6 +1399,71 @@ pub fn parse_proxy_with_dialer(
             let adapter = parse_vless(name, config, dialer)?;
             Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
         }
+        #[cfg(feature = "ssr")]
+        "ssr" => parse_ssr(name, config, dialer),
+        #[cfg(not(feature = "ssr"))]
+        "ssr" => Err("proxy type 'ssr' requires --features ssr".into()),
+        #[cfg(feature = "wireguard")]
+        "wireguard" => parse_wireguard(name, config, dialer),
+        #[cfg(not(feature = "wireguard"))]
+        "wireguard" => Err("proxy type 'wireguard' requires --features wireguard".into()),
+        #[cfg(feature = "masque")]
+        "masque" => parse_masque(name, config, dialer),
+        #[cfg(not(feature = "masque"))]
+        "masque" => Err("proxy type 'masque' requires --features masque".into()),
+        #[cfg(feature = "shadowquic")]
+        "shadowquic" => parse_shadowquic(name, config, dialer),
+        #[cfg(not(feature = "shadowquic"))]
+        "shadowquic" => Err("proxy type 'shadowquic' requires --features shadowquic".into()),
+        #[cfg(feature = "zerotier")]
+        "zerotier" => parse_zerotier(name, config, dialer),
+        #[cfg(not(feature = "zerotier"))]
+        "zerotier" => Err("proxy type 'zerotier' requires --features zerotier".into()),
+        #[cfg(feature = "easytier")]
+        "easytier" => parse_easytier(name, config, dialer),
+        #[cfg(not(feature = "easytier"))]
+        "easytier" => Err("proxy type 'easytier' requires --features easytier".into()),
+        #[cfg(feature = "openvpn")]
+        "openvpn" => parse_openvpn(name, config, dialer),
+        #[cfg(not(feature = "openvpn"))]
+        "openvpn" => Err("proxy type 'openvpn' requires --features openvpn".into()),
+        #[cfg(feature = "sudoku")]
+        "sudoku" => parse_sudoku(name, config, dialer),
+        #[cfg(not(feature = "sudoku"))]
+        "sudoku" => Err("proxy type 'sudoku' requires --features sudoku".into()),
+        #[cfg(feature = "mieru")]
+        "mieru" => parse_mieru(name, config, dialer),
+        #[cfg(not(feature = "mieru"))]
+        "mieru" => Err("proxy type 'mieru' requires --features mieru".into()),
+        #[cfg(feature = "tailscale")]
+        "tailscale" => parse_tailscale(name, config, dialer),
+        #[cfg(not(feature = "tailscale"))]
+        "tailscale" => Err("proxy type 'tailscale' requires --features tailscale".into()),
+        "rematch" => parse_rematch(name, config, dialer),
+        "reject" => {
+            reject_unthreaded_dialer(name, "reject", dialer)?;
+            Ok(Arc::new(WrappedProxy::new(Box::new(rill_proxy::RejectAdapter::named(name)))))
+        }
+        #[cfg(feature = "tuic")]
+        "tuic" => parse_quic_proxy("tuic", name, config, dialer),
+        #[cfg(feature = "hysteria")]
+        "hysteria" => parse_quic_proxy("hysteria", name, config, dialer),
+        #[cfg(not(feature = "hysteria"))]
+        "hysteria" => Err("proxy type 'hysteria' requires --features hysteria".into()),
+        #[cfg(not(feature = "tuic"))]
+        "tuic" => Err("proxy type 'tuic' requires --features tuic".into()),
+        #[cfg(feature = "ssh")]
+        "ssh" => parse_ssh(name, config, dialer),
+        #[cfg(not(feature = "ssh"))]
+        "ssh" => Err(feature_gated_proxy_type("ssh")),
+        #[cfg(feature = "naive")]
+        "naive" => parse_naive(name, config, dialer),
+        #[cfg(not(feature = "naive"))]
+        "naive" => Err("proxy type 'naive' requires --features naive".into()),
+        #[cfg(feature = "gost-relay")]
+        "gost-relay" => parse_gost_relay(name, config, dialer),
+        #[cfg(not(feature = "gost-relay"))]
+        "gost-relay" => Err("proxy type 'gost-relay' requires --features gost-relay".into()),
         "http" => {
             let adapter = parse_http(name, config, dialer)?;
             Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
@@ -404,7 +1522,7 @@ pub fn parse_proxy_with_dialer(
         "vmess" => Err(feature_gated_proxy_type("vmess")),
         #[cfg(not(feature = "snell"))]
         "snell" => Err(feature_gated_proxy_type("snell")),
-        // `node_is_trusttunnel` trims and ignores case; this dispatch is
+        // `unavailable_type` trims and ignores case; this dispatch is
         // exact, like mihomo's. Without this arm a ` trusttunnel ` or
         // `TrustTunnel` node reports a generic "unsupported proxy type"
         // while still being *treated* as a TT node by that gate — name the
@@ -473,7 +1591,8 @@ fn reject_unthreaded_dialer(
     feature = "hysteria2",
     feature = "vmess",
     feature = "snell",
-    feature = "trusttunnel"
+    feature = "trusttunnel",
+    feature = "ssh"
 )))]
 fn feature_gated_proxy_type(proxy_type: &str) -> String {
     if proxy_type == "trusttunnel" {
@@ -1092,14 +2211,18 @@ fn parse_trusttunnel(
     if options.health_check {
         tracing::warn!(name, "trusttunnel: mihomo performs idle health checks; this client currently checks only new sessions");
     }
-    #[cfg(feature = "trusttunnel-h3")]
-    let transport = if quic {
-        rill_proxy::trusttunnel::Transport::H3
-    } else {
-        rill_proxy::trusttunnel::Transport::H2
+    use rill_proxy::trusttunnel::Transport;
+    let transport = match (quic, boolean("h2-prior-knowledge", false)?) {
+        (false, false) => Transport::H2,
+        (false, true) => Transport::H2PriorKnowledge,
+        (true, true) => {
+            return Err("trusttunnel: h2-prior-knowledge is incompatible with QUIC".into())
+        }
+        #[cfg(feature = "trusttunnel-h3")]
+        (true, false) => Transport::H3,
+        #[cfg(not(feature = "trusttunnel-h3"))]
+        (true, false) => return Err("trusttunnel: QUIC requires trusttunnel-h3".into()),
     };
-    #[cfg(not(feature = "trusttunnel-h3"))]
-    let transport = rill_proxy::trusttunnel::Transport::H2;
     let adapter = rill_proxy::trusttunnel::TrustTunnelAdapter::new(
         name,
         server,
@@ -2575,8 +3698,7 @@ fn parse_reality_short_id(s: &str) -> std::result::Result<Vec<u8>, String> {
 /// A VLESS / VMess user id. As in mihomo (`utils.UUIDMap`, after
 /// Xray-core), a string that is not a UUID stands for the version-5 UUID
 /// of that string in the nil namespace, so `uuid: my-password` works.
-#[cfg(any(feature = "vless", feature = "vmess"))]
-fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
+pub(crate) fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
     match parse_uuid_literal(s) {
         Ok(bytes) => Ok(bytes),
         Err(_) if !s.trim().is_empty() => Ok(uuid_v5_nil(s)),
@@ -2585,7 +3707,6 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
 }
 
 /// RFC 9562 version-5 UUID of `name` in the nil namespace.
-#[cfg(any(feature = "vless", feature = "vmess"))]
 fn uuid_v5_nil(name: &str) -> [u8; 16] {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -2603,8 +3724,7 @@ fn uuid_v5_nil(name: &str) -> [u8; 16] {
 ///
 /// Accepts: `"b831381d-6324-4d53-ad4f-8cda48b30811"` or
 ///          `"b831381d63244d53ad4f8cda48b30811"`.
-#[cfg(any(feature = "vless", feature = "vmess"))]
-fn parse_uuid_literal(s: &str) -> std::result::Result<[u8; 16], String> {
+pub(crate) fn parse_uuid_literal(s: &str) -> std::result::Result<[u8; 16], String> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
         return Err(format!(

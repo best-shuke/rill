@@ -145,6 +145,15 @@ pub struct RecvState {
 }
 
 impl RecvState {
+    /// Request body on the server, or an already validated CONNECT response.
+    pub fn ready(stream: h2::RecvStream) -> Self {
+        Self {
+            inner: RecvInner::Ready(stream),
+            timeout: None,
+            status: StatusPolicy::Success,
+            label: "h2",
+        }
+    }
     pub fn new(response: h2::client::ResponseFuture) -> Self {
         Self {
             inner: RecvInner::Pending(response),

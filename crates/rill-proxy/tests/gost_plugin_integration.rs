@@ -1,5 +1,5 @@
-#![cfg(all(feature = "ss", feature = "mux"))]
-//! Real-server integration test for the built-in `gost-plugin` transport.
+#![cfg(any(feature = "gost-relay", all(feature = "ss", feature = "mux")))]
+//! Real-server integration tests for the GOST plugin and relay outbound.
 //!
 //!   rill ShadowsocksAdapter  --ws+smux-->  gost `ss+mws` listener  -->  TCP echo
 //!
@@ -14,8 +14,7 @@
 
 use rill_common::{Metadata, Network, ProxyAdapter};
 use rill_proxy::dialer::DirectDialer;
-use rill_proxy::ShadowsocksAdapter;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,8 +23,6 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Duration};
 
-const SS_PASSWORD: &str = "test-password-1234";
-const SS_CIPHER: &str = "aes-256-gcm";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `$GOST_BIN` overrides; otherwise `gost` must be on PATH.
@@ -81,12 +78,10 @@ async fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-/// `gost -L "ss+mws://cipher:pass@127.0.0.1:port?path=/ws"` — the upstream
-/// mux-websocket SS listener (see the gost-plugin / mihomo docs).
-async fn start_gost_mws(gost: &PathBuf, port: u16) -> Child {
-    let spec = format!("ss+mws://{SS_CIPHER}:{SS_PASSWORD}@127.0.0.1:{port}?path=/ws");
+/// Launch the selected GOST listener and wait for its loopback socket.
+async fn start_gost(gost: &PathBuf, port: u16, spec: &str) -> Child {
     let child = Command::new(gost)
-        .args(["-L", &spec])
+        .args(["-L", spec])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -105,8 +100,13 @@ async fn start_gost_mws(gost: &PathBuf, port: u16) -> Child {
     panic!("gost did not become ready within 5 seconds");
 }
 
+#[cfg(all(feature = "ss", feature = "mux"))]
 #[tokio::test]
 async fn test_ss_gost_plugin_ws_mux_real_server() {
+    use rill_proxy::ShadowsocksAdapter;
+    use std::net::{IpAddr, Ipv4Addr};
+    const SS_PASSWORD: &str = "test-password-1234";
+    const SS_CIPHER: &str = "aes-256-gcm";
     let Some(gost) = gost_binary() else {
         eprintln!("SKIP: gost binary not found ($GOST_BIN unset, `gost` not on PATH)");
         return;
@@ -114,7 +114,8 @@ async fn test_ss_gost_plugin_ws_mux_real_server() {
 
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let gost_port = free_port().await;
-    let _gost = start_gost_mws(&gost, gost_port).await;
+    let spec = format!("ss+mws://{SS_CIPHER}:{SS_PASSWORD}@127.0.0.1:{gost_port}?path=/ws");
+    let _gost = start_gost(&gost, gost_port, &spec).await;
 
     let adapter = ShadowsocksAdapter::new(
         "test-ss-gost-ws-mux",
@@ -158,4 +159,94 @@ async fn test_ss_gost_plugin_ws_mux_real_server() {
         .await
         .expect("read_exact2 failed");
     assert_eq!(&buf2, payload2, "echo mismatch round 2");
+}
+
+#[cfg(feature = "gost-relay")]
+#[tokio::test]
+async fn gost_relay_authenticated_tcp_and_udp_real_server() {
+    use rill_proxy::{
+        gost_relay::{GostRelay, Options},
+        TransportChain,
+    };
+    use rill_transport::{
+        tls::{TlsConfig, TlsLayer},
+        ws::{WsConfig, WsLayer},
+    };
+    use tokio::net::UdpSocket;
+
+    let Some(gost) = gost_binary() else {
+        eprintln!("SKIP: gost binary not found ($GOST_BIN unset, `gost` not on PATH)");
+        return;
+    };
+    let (echo, _task) = start_tcp_echo_server().await;
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = udp_echo.local_addr().unwrap();
+    for mode in ["tcp", "ws", "tls", "mws", "mwss"] {
+        let port = free_port().await;
+        let spec = format!("relay+{mode}://foo:bar@127.0.0.1:{port}");
+        let _server = start_gost(&gost, port, &spec).await;
+        let mut chain = TransportChain::empty();
+        if matches!(mode, "tls" | "mwss") {
+            let mut tls = TlsConfig::new("localhost");
+            tls.skip_cert_verify = true; // ephemeral loopback certificate
+            chain.push(Box::new(TlsLayer::new(&tls).unwrap()));
+        }
+        if mode.contains("ws") {
+            chain.push(Box::new(
+                WsLayer::new(WsConfig {
+                    host_header: Some("localhost".into()),
+                    path: "/ws".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ));
+        }
+        let opts = Options {
+            username: "foo",
+            password: "bar",
+            udp: true,
+            forward: false,
+            mux: mode.starts_with('m'),
+        };
+        let adapter = GostRelay::new(
+            "test",
+            "127.0.0.1",
+            port,
+            &opts,
+            chain,
+            Arc::new(DirectDialer),
+        )
+        .unwrap();
+        timeout(TIMEOUT, async {
+            let mut meta = Metadata {
+                dst_ip: Some(echo.ip()),
+                dst_port: echo.port(),
+                ..Default::default()
+            };
+            let mut stream = adapter.dial_tcp(&meta).await.unwrap();
+            stream.write_all(b"hello").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0; 5];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"hello", "{mode}");
+            meta.network = Network::Udp;
+            meta.dst_port = peer.port();
+            let udp = adapter.dial_udp(&meta).await.unwrap();
+            assert!(udp
+                .write_packet(b"wrong", &SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .is_err());
+            for msg in [b"first".as_slice(), b"next"] {
+                udp.write_packet(msg, &peer).await.unwrap();
+                let (n, src) = udp_echo.recv_from(&mut reply).await.unwrap();
+                assert_eq!(&reply[..n], msg);
+                udp_echo.send_to(b"pong", src).await.unwrap();
+                let (n, from) = udp.read_packet(&mut reply).await.unwrap();
+                assert_eq!(from, peer);
+                assert_eq!(&reply[..n], b"pong");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("GOST {mode} timed out"));
+    }
 }

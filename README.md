@@ -13,16 +13,17 @@
 
 早期开发中。已经可用：
 
-- 出站：Shadowsocks（含 2022）、VMess、VLESS（Vision / Reality）、Trojan、Hysteria2、AnyTLS、Snell、HTTP、SOCKS5
+- 出站：Shadowsocks（含 2022）、VMess、VLESS（Vision / Reality）、Trojan、Hysteria2、AnyTLS、Snell、HTTP、SOCKS5、GOST Relay、Naive（HTTPS / HTTP/2）、SSR、Hysteria、TUIC、Mieru、Sudoku、Direct、DNS、Reject、Rematch
+- 可选出站包含 TrustTunnel、ShadowQUIC、SSH、WireGuard、MASQUE、OpenVPN、ZeroTier、EasyTier 和实验性 Tailscale
 - 策略组：select、url-test、fallback、load-balance、relay，以及 `dialer-proxy` 链
 - 规则：DOMAIN 系列、GEOIP、GEOSITE、IP-ASN、RULE-SET、逻辑规则、SUB-RULE、进程规则等
 - DNS：fake-ip、DoH、DoT、nameserver-policy、fallback-filter、hosts
-- 入站：mixed / HTTP / SOCKS5、TProxy、TUN
+- 入站：mixed / HTTP / SOCKS5、TProxy、Redir、TUN、固定端口转发、VMess、VLESS、Trojan、Snell、AnyTLS、Naive、TrustTunnel（HTTP/2）、Hysteria2、Hysteria2 Realm、TUIC、Mieru、Sudoku，另可选 Shadowsocks 和 ShadowQUIC
 - REST API：mihomo 兼容的 `/proxies`、`/configs`、`/version` 等
 
 全局 TUN 已支持默认路由变化、路由排除和 TCP / UDP DNS 劫持。IPv6 和严格路由的支持范围见 [TUN 平台说明](docs/tun.md)。GEOIP 支持 `geoip.metadb` 和 `geodata-mode: true` 下的 `GeoIP.dat`。
 
-[运行诊断和验收方法](docs/desktop-diagnostics.md)涵盖配置检查、需要重启的变更、连接耗时、失败分类和回归测试。TUIC、WireGuard 等协议仍未支持。
+[运行诊断和验收方法](docs/desktop-diagnostics.md)涵盖配置检查、需要重启的变更、连接耗时、失败分类和回归测试。[协议覆盖清单与互通测试](docs/mihomo-protocols.md)列出各协议的可选功能与限制。使用 `cargo build --locked --release -p rill-app --features mihomo-protocols` 构建协议互通测试版。该版本含 LGPL 的 EasyTier 和实验性 Tailscale。Tailscale 的上游库仍有安全风险，请勿用于生产。
 
 和 mihomo 的已知差异见 [docs/migration-from-go-mihomo.md](docs/migration-from-go-mihomo.md)。
 

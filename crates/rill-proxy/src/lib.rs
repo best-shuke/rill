@@ -1,20 +1,33 @@
 //! Outbound proxy protocol implementations and groups for the rill kernel.
 //!
 //! Adapters for Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS,
-//! HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest, Fallback,
+//! HTTP, SOCKS5, GOST relay, Direct, and Reject, plus Selector, URLTest, Fallback,
 //! LoadBalance, and Relay groups.
 
-/// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
-#[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
+/// BoringSSL record-layer AEAD shared by Snell, Sudoku, VMess and VLESS encryption.
+#[cfg(any(
+    feature = "snell",
+    feature = "sudoku",
+    feature = "vmess",
+    feature = "vless-encryption"
+))]
 mod aead;
 #[cfg(feature = "xpro")]
 pub mod xpro;
 
+#[cfg(any(feature = "ss", feature = "gost-relay"))]
+mod cert_pin;
 pub mod dialer;
 pub mod direct;
 pub mod dns_out;
+#[cfg(any(feature = "vless", feature = "gost-relay"))]
+mod framed_udp;
+#[cfg(feature = "gost-relay")]
+pub mod gost_relay;
 pub mod group;
 pub mod health;
+#[cfg(feature = "naive")]
+pub mod naive;
 
 /// Connect the transport timing hook to the engine's aggregate counters.
 pub fn enable_tls_metrics() {
@@ -28,9 +41,57 @@ pub fn enable_tls_metrics() {
 pub mod http_adapter;
 #[cfg(feature = "mux")]
 pub mod mux;
+// A standalone GOST build needs only the smux v1 codec. Keep its module
+// path identical to the full build without compiling other mux protocols.
+#[cfg(all(
+    any(
+        feature = "sudoku",
+        feature = "mieru",
+        feature = "shadowquic",
+        feature = "gost-relay"
+    ),
+    not(feature = "mux")
+))]
+pub mod mux {
+    #[cfg(any(feature = "sudoku", feature = "shadowquic", feature = "mieru"))]
+    pub mod address;
+    #[cfg(feature = "gost-relay")]
+    pub mod smux;
+}
+#[cfg(feature = "easytier")]
+pub mod easytier;
+#[cfg(any(feature = "sudoku", feature = "mieru"))]
+mod framed_io;
+#[cfg(any(
+    feature = "zerotier",
+    feature = "easytier",
+    feature = "openvpn",
+    feature = "wireguard",
+    feature = "masque"
+))]
+mod ip_stack;
+#[cfg(feature = "masque")]
+pub mod masque;
+#[cfg(feature = "mieru")]
+pub mod mieru;
+#[cfg(feature = "openvpn")]
+pub mod openvpn;
+#[cfg(feature = "tuic")]
+pub mod quic_session;
 pub mod reject;
+pub mod rematch;
+#[cfg(feature = "shadowquic")]
+pub mod shadowquic;
 pub mod socks5_adapter;
+#[cfg(feature = "ssh")]
+pub mod ssh;
+#[cfg(feature = "ssr")]
+pub mod ssr;
 pub mod stream_conn;
+#[cfg(feature = "sudoku")]
+pub mod sudoku;
+#[cfg(feature = "tailscale")]
+pub mod tailscale;
 #[cfg(any(
     all(feature = "vmess", not(target_os = "macos")),
     feature = "vless-encryption"
@@ -39,7 +100,15 @@ pub(crate) mod tasked_duplex;
 pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]
 pub mod trusttunnel;
+#[cfg(feature = "trusttunnel-wire")]
+pub mod trusttunnel_wire;
+#[cfg(feature = "tuic")]
+pub mod tuic;
 pub mod unavailable;
+#[cfg(feature = "wireguard")]
+pub mod wireguard;
+#[cfg(feature = "zerotier")]
+pub mod zerotier;
 
 #[cfg(feature = "ech-tls-tunnel")]
 pub mod ech_tls_tunnel;
@@ -67,8 +136,10 @@ pub mod v2ray_plugin;
 
 /// `uot.AddrParser` per-packet address headers — shared by the anytls and
 /// kcptun UDP-over-TCP relays.
-#[cfg(any(feature = "anytls", feature = "kcptun"))]
+#[cfg(any(feature = "naive", feature = "anytls", feature = "kcptun"))]
 mod uot;
+#[cfg(any(feature = "naive", feature = "kcptun"))]
+mod uot_packet;
 
 #[cfg(feature = "trojan")]
 pub mod trojan;
@@ -138,6 +209,8 @@ pub use vmess::VmessAdapter;
 /// (issue #514).
 #[cfg(any(
     feature = "trojan",
+    feature = "naive",
+    feature = "gost-relay",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
@@ -150,6 +223,8 @@ pub(crate) struct PoisonOnIncomplete<'a> {
 
 #[cfg(any(
     feature = "trojan",
+    feature = "naive",
+    feature = "gost-relay",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
@@ -166,6 +241,8 @@ impl<'a> PoisonOnIncomplete<'a> {
 
 #[cfg(any(
     feature = "trojan",
+    feature = "naive",
+    feature = "gost-relay",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
@@ -187,6 +264,8 @@ impl Drop for PoisonOnIncomplete<'_> {
 /// mid-frame state internally; see call sites).
 #[cfg(any(
     feature = "trojan",
+    feature = "naive",
+    feature = "gost-relay",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",

@@ -1452,6 +1452,7 @@ fn compile_op(rule_type: RuleType, payload: &str) -> Option<RuleOp> {
         | RuleType::ProcessNameRegex
         | RuleType::ProcessPathRegex
         | RuleType::ProcessNameWildcard
+        | RuleType::RematchName
         | RuleType::ProcessPathWildcard => None,
     }
 }

@@ -222,11 +222,7 @@ impl Stream {
         })?;
         let len = buf.len().min(MAX_FRAME_PAYLOAD);
         self.writer
-            .enqueue(
-                Frame::data(self.id, Bytes::copy_from_slice(&buf[..len])),
-                Some(permit),
-                None,
-            )
+            .enqueue_push(self.id, &buf[..len], permit)
             .map_err(std::io::Error::other)?;
         Poll::Ready(Ok(len))
     }
@@ -330,6 +326,15 @@ mod tests {
     fn frame(request: WriteRequest) -> Frame {
         match request {
             WriteRequest::Frame { frame, .. } => frame,
+            WriteRequest::Push { mut wire, .. } => {
+                use tokio_util::codec::Decoder;
+                let frame = crate::protocol::FrameCodec
+                    .decode(&mut wire)
+                    .unwrap()
+                    .unwrap();
+                assert!(wire.is_empty());
+                frame
+            }
             WriteRequest::Flush(_) => panic!("expected frame"),
         }
     }

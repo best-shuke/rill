@@ -167,6 +167,7 @@ pub struct DnsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListenerSpec {
+    Server(Box<rill_common::inbound::Server>),
     Mixed,
     Http,
     Socks5,
@@ -249,6 +250,7 @@ impl ListenerSpec {
     /// and startup logs. Equivalent to the upstream mihomo `type:` value.
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::Server(cfg) => cfg.type_name(),
             Self::Mixed => "mixed",
             Self::Http => "http",
             Self::Socks5 => "socks5",
@@ -290,6 +292,7 @@ pub struct NamedListener {
 /// `listener-tun` feature is compiled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
+    pub listener_name: String,
     pub enable: bool,
     pub stack: TunStack,
     /// Device name; `None` = platform default.
@@ -379,6 +382,7 @@ impl Default for TunConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            listener_name: "rill-tun".into(),
             stack: TunStack::default(),
             device: None,
             // mihomo's defaults. The device subnet sits inside the default
@@ -577,6 +581,7 @@ pub fn parse_tun_config(
 
     Ok(TunConfig {
         enable: r.enable,
+        listener_name: r.listener_name.clone().unwrap_or(defaults.listener_name),
         stack: TunStack::from_raw(r.stack.as_ref()),
         device: r.device.clone().filter(|s| !s.is_empty()),
         mtu,
@@ -591,7 +596,10 @@ pub fn parse_tun_config(
         route_address,
         route_exclude_address,
         udp_timeout,
-        max_connections: global_max_connections.unwrap_or(defaults.max_connections),
+        max_connections: r
+            .max_connections
+            .or(global_max_connections)
+            .unwrap_or(defaults.max_connections),
     })
 }
 
@@ -959,7 +967,86 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     }
     let mut value: serde_yaml::Value = serde_yaml::from_str(content)?;
     value.apply_merge()?;
-    Ok(serde_yaml::from_value(value)?)
+    let mut raw = serde_yaml::from_value(value)?;
+    normalize_named_tun(&mut raw)?;
+    Ok(raw)
+}
+
+// TUN owns one process-wide stack and one outbound binding. Normalize
+// before the early binding and API reconciliation see the configuration.
+fn normalize_named_tun(raw: &mut raw::RawConfig) -> anyhow::Result<()> {
+    let Some(list) = raw.listeners.as_mut() else {
+        return Ok(());
+    };
+    let Some(index) = list
+        .iter()
+        .position(|l| l.listener_type.eq_ignore_ascii_case("tun"))
+    else {
+        return Ok(());
+    };
+    let entry = list.remove(index);
+    anyhow::ensure!(
+        !entry.name.trim().is_empty() && !list.iter().any(|l| l.name == entry.name),
+        "empty or duplicate TUN listener name"
+    );
+    anyhow::ensure!(
+        !list
+            .iter()
+            .any(|l| l.listener_type.eq_ignore_ascii_case("tun"))
+            && !raw.tun.as_ref().is_some_and(|t| t.enable),
+        "only one enabled TUN device is supported"
+    );
+    anyhow::ensure!(
+        entry.users.is_none()
+            && entry.port.is_none()
+            && entry.listen.is_none()
+            && entry.password.is_none()
+            && entry.udp.is_none()
+            && entry.cipher.is_none()
+            && entry.firewall.is_none()
+            && entry.tproxy_sni.is_none()
+            && entry.shadow_tls.is_none()
+            && entry.res_tls.is_none()
+            && entry.jls_config.is_none()
+            && entry.kcp_tun.is_none()
+            && entry.mux_option.is_none()
+            && entry.simple_obfs.is_none(),
+        "invalid named TUN options"
+    );
+    for key in entry.options.keys() {
+        anyhow::ensure!(
+            matches!(
+                key.as_str(),
+                "device"
+                    | "stack"
+                    | "mtu"
+                    | "auto-route"
+                    | "auto-detect-interface"
+                    | "dns-hijack"
+                    | "inet4-address"
+                    | "inet6-address"
+                    | "strict-route"
+                    | "route-address"
+                    | "route-exclude-address"
+                    | "inet4-route-address"
+                    | "inet6-route-address"
+                    | "inet4-route-exclude-address"
+                    | "inet6-route-exclude-address"
+                    | "outbound-interface"
+            ),
+            "unsupported named TUN option {key}"
+        );
+    }
+    let mut tun: raw::RawTun = serde_yaml::from_value(serde_yaml::to_value(entry.options)?)?;
+    tun.enable = true;
+    tun.listener_name = Some(entry.name);
+    tun.udp_timeout = entry.udp_timeout;
+    tun.max_connections = entry.max_connections;
+    // A named device must not implicitly take over system routing.
+    tun.auto_route
+        .get_or_insert(raw::RawAutoRoute::Enabled(false));
+    raw.tun = Some(tun);
+    Ok(())
 }
 
 /// Unique-per-call scratch sibling for atomic write-then-rename saves —
@@ -2038,28 +2125,17 @@ fn insert_parsed_leaves(
                     "proxies: failed to parse '{name}' (strict mode): {e}"
                 ));
             }
-            Err(e) if proxy_parser::node_is_xpro(raw_proxy) => {
-                let name = raw_proxy
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("<unnamed>");
-                warn!("XPro node is unavailable: {e}");
-                unavailable_placeholder(name, &e, rill_common::AdapterType::Xpro)
-            }
-            Err(e) if proxy_parser::node_is_trusttunnel(raw_proxy) => {
-                let name = raw_proxy
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("<unnamed>");
-                warn!(
-                    "proxies: '{name}' failed to parse ({e}); keeping the name bound \
-                     to an unavailable node so no dial can fall back past it"
-                );
-                unavailable_placeholder(name, &e, rill_common::AdapterType::TrustTunnel)
-            }
             Err(e) => {
-                warn!("Failed to parse proxy: {}", e);
-                continue;
+                let Some(kind) = proxy_parser::unavailable_type(raw_proxy) else {
+                    warn!("Failed to parse proxy: {}", e);
+                    continue;
+                };
+                let name = raw_proxy
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unnamed>");
+                warn!(proxy = name, error = %e, "keeping unavailable {kind} node bound");
+                unavailable_placeholder(name, &e, kind)
             }
         };
         // Prefer the YAML `name:` as the registry key. `proxy.name()`
@@ -2933,6 +3009,20 @@ fn rebuild_from_raw_impl(
         _ => HashMap::new(),
     };
 
+    for proxy in proxies.values() {
+        let Some(action) = proxy.rematch() else {
+            continue;
+        };
+        if let Some(target) = action.sub_rule.as_deref().filter(|s| !s.is_empty()) {
+            let block = sub_rules
+                .get(target)
+                .ok_or_else(|| anyhow::anyhow!("rematch references undefined sub-rule {target}"))?;
+            action
+                .block
+                .set(Arc::clone(block))
+                .map_err(|_| anyhow::anyhow!("rematch action already bound"))?;
+        }
+    }
     let rules = rule_parser::parse_rules_full(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
@@ -4183,21 +4273,7 @@ pub(crate) fn resolve_listener_bind(
     )
 }
 
-/// mihomo listener types rill has no inbound for.
-const UNSUPPORTED_MIHOMO_INBOUNDS: [&str; 12] = [
-    "tun",
-    "tunnel",
-    "vmess",
-    "vless",
-    "trojan",
-    "tuic",
-    "hysteria2",
-    "anytls",
-    "mieru",
-    "sudoku",
-    "trusttunnel",
-    "shadowquic",
-];
+mod server_config;
 
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
 /// Hard errors on unknown types (Class A per ADR-0002).
@@ -4215,6 +4291,10 @@ fn parse_listener_spec(
     global_tproxy_sni: bool,
 ) -> Result<ListenerSpec, anyhow::Error> {
     match raw_l.listener_type.to_lowercase().as_str() {
+        kind @ ("sudoku" | "mieru" | "shadowquic" | "hysteria2-realm" | "tuic" | "hysteria2" | "snell" | "tunnel" | "trusttunnel" | "vmess" | "vless" | "trojan" | "naive" | "anytls") => {
+            server_config::parse(kind, raw_l)
+                .map_err(|err| anyhow::anyhow!("listeners[{}]: {err}", raw_l.name))
+        }
         "mixed" => Ok(ListenerSpec::Mixed),
         "http" => Ok(ListenerSpec::Http),
         // mihomo's `socks` listener; rill's SOCKS inbound speaks 4/4a/5.
@@ -4289,7 +4369,8 @@ fn parse_listener_spec(
         })),
         other => anyhow::bail!(
             "unknown listener type '{other}'; expected mixed, http, socks, socks5, redir, \
-             tproxy, or shadowsocks"
+             tproxy, tunnel, tun, trusttunnel, vmess, vless, trojan, snell, anytls, naive, shadowsocks, \
+             hysteria2, hysteria2-realm, tuic, shadowquic, mieru, or sudoku"
         ),
     }
 }
@@ -4527,17 +4608,6 @@ fn build_named_listeners(
     // Explicit `listeners:` entries
     let mut listener_users: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
-        // Inbound protocols mihomo has and rill does not: leave them out
-        // with a warning instead of failing the whole config.
-        let ty = raw_l.listener_type.to_ascii_lowercase();
-        if UNSUPPORTED_MIHOMO_INBOUNDS.contains(&ty.as_str()) {
-            warn!(
-                "listeners[{}]: inbound type '{ty}' is not supported by rill; the listener \
-                 is not started",
-                raw_l.name
-            );
-            continue;
-        }
         let spec = parse_listener_spec(raw_l, global_tproxy_sni)?;
         if raw_l.firewall.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
             warn!(
@@ -4554,7 +4624,7 @@ fn build_named_listeners(
             );
         }
         match (&spec, raw_l.udp_timeout) {
-            (ListenerSpec::TProxy { udp: true, .. }, _) | (_, None) => {}
+            (ListenerSpec::TProxy { udp: true, .. } | ListenerSpec::Server(_), _) | (_, None) => {}
             (ListenerSpec::TProxy { .. }, Some(_)) => warn!(
                 "listeners[{}].udp-timeout: has no effect unless `udp: true` is set; \
                  remove it to suppress this warning",
@@ -4571,11 +4641,13 @@ fn build_named_listeners(
         if raw_l.udp.is_some()
             && !matches!(
                 spec,
-                ListenerSpec::TProxy { .. } | ListenerSpec::Shadowsocks(_)
+                ListenerSpec::TProxy { .. }
+                    | ListenerSpec::Shadowsocks(_)
+                    | ListenerSpec::Server(_)
             )
         {
             warn!(
-                "listeners[{}].udp: only meaningful on `type: tproxy`/`shadowsocks`, \
+                "listeners[{}].udp: only meaningful on `type: tproxy`/`shadowsocks`/`snell`, \
                  ignored; remove it to suppress this warning",
                 raw_l.name
             );
@@ -4621,7 +4693,7 @@ fn build_named_listeners(
                     raw_l.name.clone(),
                     parse_listener_users(&raw_l.name, users)?,
                 ));
-            } else {
+            } else if !matches!(spec, ListenerSpec::Server(_)) {
                 warn!(
                     "listeners[{}].users: only used on mixed / http / socks listeners, ignored",
                     raw_l.name
@@ -4683,6 +4755,7 @@ pub async fn build_config(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<Config, anyhow::Error> {
+    normalize_named_tun(&mut raw)?;
     // Pre-resolve any DNS-sourced ECH configs into inline base64 so the
     // sync `parse_proxy` path that follows can stay sync. Failures warn
     // and leave the map unchanged — except the `enable: true` with no

@@ -687,3 +687,29 @@ fn stack_round_trips_as_written() {
         assert!(saved.contains(&format!("stack: {value}")), "{saved}");
     }
 }
+
+#[tokio::test]
+async fn named_tun_survives_normalization_and_reconciliation() {
+    let yaml = "listeners:\n  - {type: tun, name: office, mtu: 1450, inet4-address: [10.8.0.1/30], udp-timeout: 17, max-connections: 37}\nrules: ['IN-NAME,office,DIRECT']\n";
+    let cfg = rill_config::load_config_from_str(yaml).await.unwrap();
+    assert!(cfg.tun.enable);
+    assert!(!cfg.tun.auto_route);
+    assert_eq!(cfg.tun.listener_name, "office");
+    assert_eq!(cfg.tun.mtu, 1450);
+    assert_eq!(cfg.tun.max_connections, 37);
+    assert_eq!(cfg.tun.inet4_address.to_string(), "10.8.0.1/30");
+    let saved = serde_yaml::to_string(&cfg.raw).unwrap();
+    let reloaded = rill_config::load_config_from_str(&saved).await.unwrap();
+    assert_eq!(cfg.tun, reloaded.tun);
+    for extra in [
+        "tun: {enable: true}",
+        "listeners: [{name: b, type: tun}, {name: a, type: tun}]",
+    ] {
+        let input = if extra.starts_with("tun:") {
+            format!("{yaml}{extra}")
+        } else {
+            extra.to_owned()
+        };
+        assert!(rill_config::load_config_from_str(&input).await.is_err());
+    }
+}

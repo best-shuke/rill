@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/xpro"]
+exclude = ["vendor/xpro", "vendor/easytier", "vendor/ts_runtime", "vendor/ts_dataplane"]
 members = [
     "crates/rill-common",
     "crates/rill-trie",
@@ -284,3 +284,8 @@ rill-tunnel = { path = "crates/rill-tunnel", version = "0.2.2" }
 rill-listener = { path = "crates/rill-listener", version = "0.2.2", default-features = false }
 rill-api = { path = "crates/rill-api", version = "0.2.2" }
 rill-config = { path = "crates/rill-config", version = "0.2.2", default-features = false }
+
+# Avoid a DERP map/latency feedback loop and stop relay workers on shutdown.
+[patch.crates-io]
+ts_runtime = { path = "vendor/ts_runtime" }
+ts_dataplane = { path = "vendor/ts_dataplane" }

@@ -1,6 +1,6 @@
 # Migration guide: Go mihomo → rill
 
-Last updated: 2026-11-08. Tracks the current default app feature set.
+Protocol inventory updated 2026-12-28. Tracks the current default app feature set.
 Owner: pm. Tracks roadmap item: **M1.H-3**.
 Review cadence: updated at each milestone exit.
 
@@ -50,7 +50,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `external-controller` | ✓ | REST API on same port. |
 | `secret` (Bearer auth) | ✓ | Enforced (security fix vs upstream). |
 | `authentication` + `skip-auth-prefixes` | ✓ | Inbound proxy auth (M1.F-3). |
-| `listeners:` named listeners | ✓ | Named listener array (M1.F-1). |
+| `listeners:` named listeners | ✓ | See the [inbound inventory and options](mihomo-protocols.md) for all 21 types. Shadowsocks and ShadowQUIC require features. Named TUN shares the global device. |
 | `proxies:` — Shadowsocks | ✓ | Including AEAD 2022 ciphers. |
 | `proxies:` — Trojan | ✓ | TLS + WebSocket transport. |
 | `proxies:` — Direct, Reject | ✓ | Fully supported. |
@@ -61,7 +61,11 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping, bandwidth hints. |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
-| `proxies:` — TUIC / WireGuard / SSH | ✗ | Not implemented. |
+| `proxies:` — Naive | ~ | HTTPS with HTTP/2 CONNECT and optional UDP-over-TCP v1/v2. Inline CA certificates are accepted. QUIC is unsupported. |
+| `proxies:` — GOST relay | ~ | TCP, UDP-over-TCP, WS, TLS and smux v1 in the default build. Client certificates require inline PEM. See the [protocol inventory and example](mihomo-protocols.md). |
+| `proxies:` — TUIC / Hysteria / SSR / Mieru / Sudoku / Rematch | ~ | Included in the desktop bundle. See the [tested transports](mihomo-protocols.md). |
+| `proxies:` — WireGuard / SSH / ShadowQUIC / OpenVPN / MASQUE / TrustTunnel | ~ | Enable the corresponding Cargo features. Transport options vary by protocol. |
+| `proxies:` — EasyTier / ZeroTier / Tailscale | ~ | Optional, limited network profiles. Tailscale is experimental and unsuitable for production. |
 | `proxy-groups:` — selector, url-test, fallback | ✓ | Fully supported. |
 | `proxy-groups:` — load-balance | ✓ | consistent-hashing (default, as in mihomo), round-robin, sticky-sessions. |
 | `proxy-groups:` — relay | ✓ | Chain multiple outbounds (M1.C-2). |
@@ -136,7 +140,7 @@ security gaps and typo-likely mistakes become hard errors (Class A).
 |---------|-----------|-------------|
 | Duplicate listener port | Silently overwrites last | Hard parse error naming both conflicting listeners |
 | Duplicate listener name | Silently overwrites last | Hard parse error |
-| Unknown listener type (e.g. `type: foo`) | Config error | Hard parse error. `socks` and `redir` are supported; mihomo inbounds rill lacks (`vmess`, `tuic`, `tunnel`, …) are skipped with a warning. |
+| Unknown listener type (e.g. `type: foo`) | Config error | Hard parse error. See the [feature and interoperability matrix](mihomo-protocols.md) for optional listeners and supported transports. |
 | Shorthand port + `listeners:` entry on same port | Both accepted | Hard parse error (same as duplicate port) |
 | `authentication` entry with no `:` | Silently stored with empty password | Hard parse error |
 | `authentication` entry with empty username (`:pass`) | Silently accepted | Hard parse error |
@@ -220,7 +224,7 @@ proxies:
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
 
-**Deferred:** VLESS inbound.
+The VLESS inbound accepts plain or TLS streams and regular UDP or single-session XUDP. Vision and REALITY are outbound only.
 
 ### HTTP CONNECT outbound
 
@@ -279,17 +283,14 @@ proxies:
 an `atyp 0x03` (domain) request. IP-only dial is used only when no hostname is
 available. This preserves domain for SNI and logging on the destination server.
 
-### Not supported in the default app build
+### Protocol coverage and validation
 
-The following protocols are not available in the default app build. Using them
-in `proxies:` will produce a hard parse error unless a feature note says
-otherwise:
-
-- **TUIC** — not implemented.
-- **WireGuard** — niche; deferred.
-- **SSH** — niche; deferred.
-- **AnyTLS** — supported. Part of the `full` bundle, so the published release
-  binaries carry it; `minimal` builds leave it out (ADR-0007 binary-size caps).
+The [protocol inventory](mihomo-protocols.md) lists default and optional
+adapters, supported options and interoperability checks for each.
+Use `strict: true` to fail validation on unsupported or malformed proxy
+nodes. Lenient mode can skip unrecognized nodes. A failed optional tunnel, Naive, GOST relay,
+TrustTunnel or XPro node keeps its name and rejects dials in lenient mode
+so a rule targeting that node stays bound.
 
 ---
 
@@ -584,7 +585,7 @@ using them will produce a clear error at startup.
 
 | Feature | Reason | Alternative |
 |---------|--------|-------------|
-| TUIC, WireGuard, SSH protocols | Protocol scope and dependency budget | Revisit in M2+ if users need them |
+| Optional networking features | Dependency and size budget | Select only the features required by the deployment |
 | TUN inbound | L3-device transparent proxy (issue #326) | `tun:` section with the `listener-tun` Cargo feature |
 
 ---
@@ -634,10 +635,9 @@ cargo build --release --no-default-features -p rill-dns
 
 Most common format from public providers. Typical issues:
 
-1. **Unsupported proxy types** — TUIC, WireGuard, SSH, ShadowsocksR, and other
-   niche upstream protocols still need replacement or removal. AnyTLS works
-   out of the box in the release binaries; a `minimal` build needs
-   `--features anytls`.
+1. Check the [protocol matrix](mihomo-protocols.md) against the subscription.
+   TUIC, SSR, Hysteria and AnyTLS ship in the default desktop build.
+   Enable `--features wireguard,ssh` for the corresponding nodes.
 2. **`enhanced-mode: fake-ip`** — supported. Migration from a prior
    rill release that warned-and-fell-back to `normal` is automatic;
    no config change required.
@@ -744,7 +744,6 @@ These have been tested against a real subscription and confirmed working:
 
 The following are unsupported or intentionally rejected:
 
-- **TUIC / WireGuard / SSH / ShadowsocksR / Hysteria (v1) / Mieru proxies** — not implemented; such nodes are skipped with a warning and groups keep their other members.
 - **AnyTLS proxies in a `minimal` build** — hard error; the `full` bundle and
   the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.

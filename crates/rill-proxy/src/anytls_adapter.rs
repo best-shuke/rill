@@ -23,11 +23,11 @@ use anytls_rs::session::{Session, Stream as AnytlsStream};
 use anytls_rs::{AsyncStream, TlsConnect, TlsConnectFuture};
 use async_trait::async_trait;
 use bytes::Bytes;
-use parking_lot::Mutex;
 use rill_transport::tls::{TlsConfig, TlsLayer};
 use rill_transport::Transport as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedMutexGuard;
 
 use rill_common::{
     AdapterType, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result, RillError,
@@ -136,7 +136,7 @@ impl ProxyAdapter for AnytlsAdapter {
             .create_proxy_stream((host, port))
             .await
             .map_err(|e| anytls_err("dial", e))?;
-        Ok(Box::new(AnytlsConn::new(stream, session)))
+        Ok(Box::new(AnytlsConn::new(stream, session, false).await))
     }
 
     /// Run TLS + the AnyTLS session handshake over an existing stream
@@ -168,7 +168,7 @@ impl ProxyAdapter for AnytlsAdapter {
             .create_proxy_stream_on_tls(tls_stream, (host, port))
             .await
             .map_err(|e| anytls_err("relay dial", e))?;
-        Ok(Box::new(AnytlsConn::new_owned(stream, session)))
+        Ok(Box::new(AnytlsConn::new(stream, session, true).await))
     }
 
     /// Open a udp-over-tcp v2 relay stream (issue #75 follow-up).
@@ -253,14 +253,8 @@ fn anytls_tcp_destination(metadata: &Metadata) -> Result<String> {
 
 /// Bridge `(Arc<Stream>, Arc<Session>)` into a `ProxyConn`-shaped value.
 ///
-/// The upstream `Stream` impls `AsyncRead`/`AsyncWrite` on `Pin<&mut Self>`,
-/// but `create_proxy_stream` only hands us an `Arc<Stream>` — we can never
-/// obtain `&mut Stream`. So we re-implement the traits against its public
-/// reader and cancellation-safe writer-channel APIs.
-// The pending read future is `Send` but not `Sync`; `ProxyConn` requires
-// `Sync`, so it is wrapped in `parking_lot::Mutex`.
-type PendingRead = Pin<Box<dyn std::future::Future<Output = io::Result<Vec<u8>>> + Send>>;
-
+/// The session owns the write queue. This TCP connection is the sole
+/// consumer of its stream's reader, so acquire it once at dial time.
 struct AnytlsConn {
     stream: Arc<AnytlsStream>,
     // Keep the owning session alive even if the adapter is dropped while
@@ -271,27 +265,17 @@ struct AnytlsConn {
     /// closed when the conn drops rather than living until the transport
     /// dies (the heartbeat only reaps sessions whose peer stops answering).
     session_owned: bool,
-    pending_read: Mutex<Option<PendingRead>>,
+    reader: OwnedMutexGuard<anytls_rs::session::StreamReader>,
 }
 
 impl AnytlsConn {
-    fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
+    async fn new(stream: Arc<AnytlsStream>, session: Arc<Session>, session_owned: bool) -> Self {
+        let reader = Arc::clone(stream.reader()).lock_owned().await;
         Self {
             stream,
             session,
-            session_owned: false,
-            pending_read: Mutex::new(None),
-        }
-    }
-
-    /// Construct a conn that owns its session outright (relay `connect_over`
-    /// path — the session is deliberately unpooled).
-    fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
-        Self {
-            stream,
-            session,
-            session_owned: true,
-            pending_read: Mutex::new(None),
+            session_owned,
+            reader,
         }
     }
 
@@ -313,39 +297,7 @@ impl AsyncRead for AnytlsConn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let remaining = buf.remaining();
-        if remaining == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        let mut guard = self.pending_read.lock();
-        if guard.is_none() {
-            let reader = Arc::clone(self.stream.reader());
-            let fut = async move {
-                let mut g = reader.lock().await;
-                let mut tmp = vec![0u8; remaining];
-                let n = g
-                    .read(&mut tmp)
-                    .await
-                    .map_err(|e| io::Error::other(format!("anytls read: {e}")))?;
-                tmp.truncate(n);
-                Ok(tmp)
-            };
-            *guard = Some(Box::pin(fut));
-        }
-        let fut = guard.as_mut().expect("just set");
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(data)) => {
-                *guard = None;
-                buf.put_slice(&data);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => {
-                *guard = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        Pin::new(&mut *self.get_mut().reader).poll_read(cx, buf)
     }
 }
 
@@ -809,6 +761,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_pending_read_accepts_a_smaller_buffer() {
+        let (session, mut peer) = test_session().await;
+        let (stream, _) = session.open_stream().await.unwrap();
+        let id = stream.id();
+        assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
+        let mut conn = AnytlsConn::new(stream, session, false).await;
+        let mut scratch = [0; 1024];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut conn)
+            .poll_read(&mut cx, &mut ReadBuf::new(&mut scratch))
+            .is_pending());
+        peer.write_u8(Command::Push.into()).await.unwrap();
+        peer.write_u32(id).await.unwrap();
+        peer.write_u16(6).await.unwrap();
+        peer.write_all(b"abcdef").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            conn.read_exact(&mut scratch[..2]).await.unwrap();
+            conn.read_exact(&mut scratch[2..6]).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(&scratch[..6], b"abcdef");
+    }
+
+    #[tokio::test]
     async fn tcp_drop_during_partial_frame_preserves_other_streams() {
         let (session, mut peer) = test_session().await;
         let (first, _) = session.open_stream().await.unwrap();
@@ -817,8 +794,8 @@ mod tests {
         let second_id = second.id();
         assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
         assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
-        let mut first = AnytlsConn::new(first, Arc::clone(&session));
-        let mut second = AnytlsConn::new(second, Arc::clone(&session));
+        let mut first = AnytlsConn::new(first, Arc::clone(&session), false).await;
+        let mut second = AnytlsConn::new(second, Arc::clone(&session), false).await;
         first.write_all(&[42; 512]).await.unwrap();
 
         // A 64-byte duplex cannot fit this frame. Seeing its prefix proves

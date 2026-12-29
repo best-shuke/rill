@@ -24,6 +24,9 @@ use std::{
 pub enum Transport {
     /// HTTP/2 over TLS (PROTOCOL.md §3.1).
     H2,
+    /// TLS followed by a direct HTTP/2 preface when a known H2 endpoint
+    /// (e.g. mihomo v1.19.36) omits ALPN. Never use an explicit non-H2 selection.
+    H2PriorKnowledge,
     /// HTTP/3 over QUIC (PROTOCOL.md §3.2).
     #[cfg(feature = "trusttunnel-h3")]
     H3,
@@ -55,6 +58,7 @@ struct TlsConnector {
     server: String,
     port: u16,
     tls: TlsLayer,
+    prior_knowledge: bool,
     dialer: Arc<dyn crate::dialer::TcpDialer>,
 }
 #[async_trait]
@@ -93,7 +97,8 @@ impl StreamConnector for TlsConnector {
                 }
                 _ => io::Error::other("TrustTunnel TLS setup failed"),
             })?;
-        if tls.ssl().selected_alpn_protocol() != Some(b"h2".as_slice()) {
+        let selected = tls.ssl().selected_alpn_protocol();
+        if selected != Some(b"h2".as_slice()) && !(self.prior_knowledge && selected.is_none()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "TrustTunnel endpoint did not negotiate h2",
@@ -108,6 +113,7 @@ pub struct TrustTunnelAdapter {
     addr: String,
     client: Client,
     udp: bool,
+    dedicated_udp: bool,
     health: ProxyHealth,
 }
 impl TrustTunnelAdapter {
@@ -126,7 +132,13 @@ impl TrustTunnelAdapter {
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
         let connector = match transport {
-            Transport::H2 => Self::h2_connector(server, port, tls, dialer)?,
+            Transport::H2 | Transport::H2PriorKnowledge => Self::h2_connector(
+                server,
+                port,
+                tls,
+                dialer,
+                matches!(transport, Transport::H2PriorKnowledge),
+            )?,
             #[cfg(feature = "trusttunnel-h3")]
             Transport::H3 => Arc::new(protocol::QuicConnector::new(
                 server,
@@ -145,6 +157,7 @@ impl TrustTunnelAdapter {
             },
             client,
             udp,
+            dedicated_udp: transport == Transport::H2PriorKnowledge,
             health: ProxyHealth::new(),
         })
     }
@@ -154,6 +167,7 @@ impl TrustTunnelAdapter {
         port: u16,
         mut tls: TlsConfig,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
+        prior_knowledge: bool,
     ) -> Result<Arc<dyn protocol::Connector>> {
         tls.alpn = vec!["h2".into()];
         tls.min_version = Some(rill_transport::tls::TlsVersion::Tls12);
@@ -162,6 +176,7 @@ impl TrustTunnelAdapter {
             server: server.into(),
             port,
             tls,
+            prior_knowledge,
             dialer,
         }))))
     }
@@ -216,9 +231,12 @@ impl ProxyAdapter for TrustTunnelAdapter {
         }
         // No source tuple is passed down on purpose: the association mints
         // its own, so the client's real address never reaches the endpoint.
-        Ok(Box::new(PacketConn(
-            self.client.udp().await.map_err(protocol_error)?,
-        )))
+        let session = if self.dedicated_udp {
+            self.client.dedicated_udp().await
+        } else {
+            self.client.udp().await
+        };
+        Ok(Box::new(PacketConn(session.map_err(protocol_error)?)))
     }
 }
 struct PacketConn(UdpAssociation);

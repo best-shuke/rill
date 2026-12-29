@@ -809,15 +809,22 @@ async fn fallback_echo(client: &Client, endpoint: &Endpoint) {
     );
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires 127.0.0.2-4 loopback aliases on lo0"
-)]
+// Darwin doesn't assign 127.0.0.2 to lo0 automatically. Use both
+// loopback families there so no privileged alias setup is needed.
+#[cfg(target_os = "macos")]
+const PRIMARY: &str = "::1";
+#[cfg(not(target_os = "macos"))]
+const PRIMARY: &str = "127.0.0.2";
+
+fn primary_addr() -> SocketAddr {
+    SocketAddr::new(PRIMARY.parse().unwrap(), 0)
+}
+
 #[tokio::test]
 async fn retirement_h3_failed_handshake_falls_back_without_cancelling_the_winner() {
     let _lock = FALLBACK_TEST_LOCK.lock().await;
     let bad = endpoint(Behaviour {
-        bind: Some("127.0.0.2:0".parse().unwrap()),
+        bind: Some(primary_addr()),
         alpn: Some(b"http/1.1"),
         ..Behaviour::default()
     })
@@ -830,7 +837,7 @@ async fn retirement_h3_failed_handshake_falls_back_without_cancelling_the_winner
         ..Behaviour::default()
     })
     .await;
-    let _resolver = fixture_resolver(&["127.0.0.2", "127.0.0.1"]);
+    let _resolver = fixture_resolver(&[PRIMARY, "127.0.0.1"]);
     fallback_echo(
         &fallback_client(bad.addr.port(), Duration::from_secs(3)),
         &healthy,
@@ -842,21 +849,17 @@ async fn retirement_h3_failed_handshake_falls_back_without_cancelling_the_winner
 /// Sequential address selection retains the one outer dial deadline. A
 /// silent first peer is a dial-policy limitation, not permission to invent
 /// a shorter per-address deadline or start speculative attempts.
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires 127.0.0.2-4 loopback aliases on lo0"
-)]
 #[tokio::test]
 async fn retirement_h3_silent_first_address_keeps_the_outer_deadline() {
     let _lock = FALLBACK_TEST_LOCK.lock().await;
-    let blackhole = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let blackhole = UdpSocket::bind(primary_addr()).await.unwrap();
     let port = blackhole.local_addr().unwrap().port();
     let healthy = endpoint(Behaviour {
         bind: Some(SocketAddr::new("127.0.0.1".parse().unwrap(), port)),
         ..Behaviour::default()
     })
     .await;
-    let _resolver = fixture_resolver(&["127.0.0.2", "127.0.0.1"]);
+    let _resolver = fixture_resolver(&[PRIMARY, "127.0.0.1"]);
     let client = fallback_client(port, Duration::from_millis(400));
     let started = tokio::time::Instant::now();
     let error = client.tcp("target.test:443").await.err().unwrap();
@@ -882,15 +885,11 @@ async fn retirement_h3_silent_first_address_keeps_the_outer_deadline() {
 /// Four candidates must not divide a 3-second handshake deadline into four
 /// 750ms deadlines: the healthy primary below answers at 1.2 seconds. This
 /// regression failed the earlier experimental address scheduler.
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires 127.0.0.2-4 loopback aliases on lo0"
-)]
 #[tokio::test]
 async fn retirement_h3_slow_primary_preserves_the_full_deadline() {
     let _lock = FALLBACK_TEST_LOCK.lock().await;
     let healthy = endpoint(Behaviour {
-        bind: Some("127.0.0.2:0".parse().unwrap()),
+        bind: Some(primary_addr()),
         first_packet_delay: Some(Duration::from_millis(1200)),
         ..Behaviour::default()
     })
@@ -899,19 +898,23 @@ async fn retirement_h3_slow_primary_preserves_the_full_deadline() {
     let blackhole = UdpSocket::bind(SocketAddr::new("127.0.0.1".parse().unwrap(), port))
         .await
         .unwrap();
+    // Keep all four DNS candidates on Darwin as well. The last two
+    // addresses need no bound server because the primary must win.
+    #[cfg(not(target_os = "macos"))]
     let _third = endpoint(Behaviour {
         bind: Some(SocketAddr::new("127.0.0.3".parse().unwrap(), port)),
         alpn: Some(b"http/1.1"),
         ..Behaviour::default()
     })
     .await;
+    #[cfg(not(target_os = "macos"))]
     let _fourth = endpoint(Behaviour {
         bind: Some(SocketAddr::new("127.0.0.4".parse().unwrap(), port)),
         alpn: Some(b"http/1.1"),
         ..Behaviour::default()
     })
     .await;
-    let _resolver = fixture_resolver(&["127.0.0.2", "127.0.0.1", "127.0.0.3", "127.0.0.4"]);
+    let _resolver = fixture_resolver(&[PRIMARY, "127.0.0.1", "127.0.0.3", "127.0.0.4"]);
     fallback_echo(&fallback_client(port, Duration::from_secs(3)), &healthy).await;
     let mut packet = [0; 2048];
     assert!(
@@ -920,15 +923,11 @@ async fn retirement_h3_slow_primary_preserves_the_full_deadline() {
     );
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires 127.0.0.2-4 loopback aliases on lo0"
-)]
 #[tokio::test]
 async fn retirement_h3_cancelled_second_attempt_stops_and_allows_retry() {
     let _lock = FALLBACK_TEST_LOCK.lock().await;
     let bad = endpoint(Behaviour {
-        bind: Some("127.0.0.2:0".parse().unwrap()),
+        bind: Some(primary_addr()),
         alpn: Some(b"http/1.1"),
         ..Behaviour::default()
     })
@@ -937,7 +936,7 @@ async fn retirement_h3_cancelled_second_attempt_stops_and_allows_retry() {
     let blackhole = UdpSocket::bind(SocketAddr::new("127.0.0.1".parse().unwrap(), port))
         .await
         .unwrap();
-    let _resolver = fixture_resolver(&["127.0.0.2", "127.0.0.1"]);
+    let _resolver = fixture_resolver(&[PRIMARY, "127.0.0.1"]);
     let client = fallback_client(port, Duration::from_secs(3));
     let dialing = client.clone();
     let task = tokio::spawn(async move { dialing.tcp("cancelled.test:443").await });

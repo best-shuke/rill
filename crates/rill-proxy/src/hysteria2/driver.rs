@@ -283,21 +283,35 @@ async fn run(
     }
 
     let mut exit = Error::Closed;
-    loop {
+    'driver: loop {
         let timeout = conn.timeout();
         tokio::select! {
             r = st.socket.recv_from(&mut recv_buf) => {
-                match r {
-                    Ok((n, from)) => {
-                        if let Some(mut dgram) = deobfs(&st, &recv_buf[..n]) {
-                            let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
-                            let info = quiche::RecvInfo { from, to: st.local };
-                            if let Err(e) = conn.recv(&mut dgram, info) {
-                                tracing::debug!("hysteria2 could not receive QUIC packet: {e}");
-                            }
+                // Bound a burst to keep commands and timers responsive.
+                let mut incoming = r;
+                for index in 0..32 {
+                    let (n, from) = match incoming {
+                        Ok(packet) => packet,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            fail(&mut ready_tx, &mut st, Error::Io(e));
+                            break 'driver;
+                        }
+                    };
+                    let packet = if let Some(obfs) = &st.obfs {
+                        obfs.decode(&mut recv_buf[..n])
+                    } else {
+                        Some(&mut recv_buf[..n])
+                    };
+                    if let Some(dgram) = packet {
+                        let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
+                        let info = quiche::RecvInfo { from, to: st.local };
+                        if let Err(e) = conn.recv(dgram, info) {
+                            tracing::debug!("hysteria2 could not receive QUIC packet: {e}");
                         }
                     }
-                    Err(e) => { fail(&mut ready_tx, &mut st, Error::Io(e)); break; }
+                    if index == 31 { break; }
+                    incoming = st.socket.try_recv_from(&mut recv_buf);
                 }
             }
             maybe = st.cmd_rx.recv() => {
@@ -345,8 +359,10 @@ async fn run(
 
         cleanup_streams(&mut st, &mut conn);
         if auth_done {
-            pump_reads(&mut st, &mut conn);
-            pump_datagrams(&mut st, &mut conn);
+            // quiche consumes the wire packet synchronously. Reuse the
+            // receive buffer instead of zeroing 80 KiB on each wake.
+            pump_reads(&mut st, &mut conn, &mut recv_buf[..16384]);
+            pump_datagrams(&mut st, &mut conn, &mut recv_buf);
         }
         pump_writes(&mut st, &mut conn);
         cleanup_streams(&mut st, &mut conn);
@@ -484,19 +500,17 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
     }
 }
 
-fn pump_reads(st: &mut State, conn: &mut quiche::Connection) {
+fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
     for s in st.streams.values_mut() {
         let _ = flush_pending(s);
     }
-    let ids: Vec<u64> = conn.readable().collect();
-    let mut buf = [0u8; 16384];
-    for id in ids {
+    for id in conn.readable() {
         if let Some(s) = st.streams.get_mut(&id) {
             if !flush_pending(s) || s.failure.is_some() {
                 continue;
             }
             loop {
-                match conn.stream_recv(id, &mut buf) {
+                match conn.stream_recv(id, buf) {
                     Ok((n, fin)) => {
                         if n > 0 {
                             ingest(s, &buf[..n]);
@@ -533,7 +547,7 @@ fn pump_reads(st: &mut State, conn: &mut quiche::Connection) {
             // Unknown / uni stream (e.g. an h3 control stream): drain and drop
             // so flow control keeps moving. We no longer drive h3 post-auth.
             loop {
-                match conn.stream_recv(id, &mut buf) {
+                match conn.stream_recv(id, buf) {
                     Ok((_, fin)) if !fin => {}
                     _ => break,
                 }
@@ -598,9 +612,8 @@ fn flush_pending(s: &mut StreamState) -> bool {
     true
 }
 
-fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection) {
-    let mut buf = [0u8; 65535];
-    while let Ok(n) = conn.dgram_recv(&mut buf) {
+fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
+    while let Ok(n) = conn.dgram_recv(buf) {
         tracing::trace!(bytes = n, "hysteria2 received QUIC datagram");
         match proto::decode_udp_message(&buf[..n]) {
             Ok(msg) => {
@@ -724,23 +737,19 @@ async fn flush_send(
             Some(hop) => hop.outgoing(),
             None => info.to,
         };
-        let payload = match st.obfs.as_ref() {
-            Some(obfs) => obfs.encode(&out[..write]),
-            None => out[..write].to_vec(),
+        let encoded;
+        let payload = if let Some(obfs) = &st.obfs {
+            encoded = obfs.encode(&out[..write]);
+            &encoded[..]
+        } else {
+            &out[..write]
         };
         tracing::trace!(
             bytes = payload.len(),
             queued = conn.dgram_send_queue_len(),
             "hysteria2 transmitting QUIC packet"
         );
-        st.socket.send_to(&payload, dest).await?;
-    }
-}
-
-fn deobfs(st: &State, raw: &[u8]) -> Option<Vec<u8>> {
-    match st.obfs.as_ref() {
-        Some(obfs) => obfs.decode(raw),
-        None => Some(raw.to_vec()),
+        st.socket.send_to(payload, dest).await?;
     }
 }
 

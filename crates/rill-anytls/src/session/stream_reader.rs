@@ -3,7 +3,7 @@
 //! 负责从 Session 接收数据并提供给上层读取
 //! 与 Stream 的写入操作完全分离
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use std::io;
 use tokio::sync::mpsc;
 
@@ -23,7 +23,7 @@ pub struct StreamReader {
 
     /// 缓冲不完整的数据
     /// 当 read buffer 小于接收到的数据时使用
-    reader_buffer: Vec<u8>,
+    reader_buffer: Bytes,
 
     /// EOF 标志
     eof: bool,
@@ -35,7 +35,7 @@ impl StreamReader {
         Self {
             id,
             reader_rx,
-            reader_buffer: Vec::new(),
+            reader_buffer: Bytes::new(),
             eof: false,
         }
     }
@@ -47,63 +47,7 @@ impl StreamReader {
     /// 2. buffer 为空时从 channel 接收
     /// 3. 处理 EOF 情况
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // 1. 先检查 EOF
-        if self.eof && self.reader_buffer.is_empty() {
-            return Ok(0);
-        }
-
-        // 2. 从 buffer 读取（如果有数据）
-        if !self.reader_buffer.is_empty() {
-            let n = std::cmp::min(self.reader_buffer.len(), buf.len());
-            buf[..n].copy_from_slice(&self.reader_buffer[..n]);
-            self.reader_buffer.drain(..n);
-
-            tracing::trace!(
-                "[StreamReader] Read {} bytes from buffer (stream_id={}, buffer_remaining={})",
-                n,
-                self.id,
-                self.reader_buffer.len()
-            );
-
-            return Ok(n);
-        }
-
-        // 3. buffer 为空，从 channel 接收新数据
-        match self.reader_rx.recv().await {
-            Some(data) => {
-                let data_len = data.len();
-                tracing::debug!(
-                    "[StreamReader] Received {} bytes from channel (stream_id={})",
-                    data_len,
-                    self.id
-                );
-
-                // 直接填充到 buf
-                let n = std::cmp::min(data.len(), buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-
-                // 剩余数据放入 buffer
-                if n < data.len() {
-                    self.reader_buffer.extend_from_slice(&data[n..]);
-                    tracing::trace!(
-                        "[StreamReader] Stored {} bytes in buffer (stream_id={})",
-                        data.len() - n,
-                        self.id
-                    );
-                }
-
-                Ok(n)
-            }
-            None => {
-                // Channel 关闭，表示 EOF
-                tracing::debug!(
-                    "[StreamReader] Channel closed (EOF) for stream_id={}",
-                    self.id
-                );
-                self.eof = true;
-                Ok(0)
-            }
-        }
+        tokio::io::AsyncReadExt::read(self, buf).await
     }
 
     /// 获取流 ID
@@ -157,36 +101,51 @@ impl tokio::io::AsyncRead for StreamReader {
     ) -> std::task::Poll<io::Result<()>> {
         use std::task::Poll;
 
-        if self.eof && self.reader_buffer.is_empty() {
+        if buf.remaining() == 0 || self.eof {
             return Poll::Ready(Ok(()));
         }
-        if !self.reader_buffer.is_empty() {
-            let n = std::cmp::min(self.reader_buffer.len(), buf.remaining());
-            buf.put_slice(&self.reader_buffer[..n]);
-            self.reader_buffer.drain(..n);
-            return Poll::Ready(Ok(()));
-        }
-        match self.reader_rx.poll_recv(cx) {
-            Poll::Ready(Some(data)) => {
-                let n = std::cmp::min(data.len(), buf.remaining());
-                buf.put_slice(&data[..n]);
-                if n < data.len() {
-                    self.reader_buffer.extend_from_slice(&data[n..]);
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(None) => {
+        while self.reader_buffer.is_empty() {
+            let Some(data) = std::task::ready!(self.reader_rx.poll_recv(cx)) else {
                 self.eof = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
+                return Poll::Ready(Ok(()));
+            };
+            self.reader_buffer = data;
         }
+        let n = self.reader_buffer.len().min(buf.remaining());
+        buf.put_slice(&self.reader_buffer[..n]);
+        // Keep a slice of the original frame rather than moving its tail
+        // on each short read. Release the allocation when fully consumed.
+        if n == self.reader_buffer.len() {
+            self.reader_buffer = Bytes::new();
+        } else {
+            self.reader_buffer.advance(n);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_push_and_short_reads_preserve_the_frame_tail() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut reader = StreamReader::new(1, rx);
+        tx.send(Bytes::new()).unwrap();
+        tx.send(Bytes::from_static(b"abcdef")).unwrap();
+        drop(tx);
+        assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+        assert!(!reader.is_eof());
+        let mut buf = [0; 6];
+        assert_eq!(reader.read(&mut buf[..1]).await.unwrap(), 1);
+        assert_eq!(reader.buffer_len(), 5);
+        reader.read_exact(&mut buf[1..]).await.unwrap();
+        assert_eq!(&buf, b"abcdef");
+        assert_eq!(reader.buffer_len(), 0);
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        assert!(reader.is_eof());
+    }
 
     #[tokio::test]
     async fn test_stream_reader_basic() {

@@ -1,9 +1,11 @@
 mod body;
 mod conn;
 pub mod header;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "vmess-server"))]
 mod inline;
 mod kdf;
+#[cfg(feature = "vmess-server")]
+pub mod server;
 
 use async_trait::async_trait;
 use rill_common::{

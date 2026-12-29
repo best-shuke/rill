@@ -9,7 +9,16 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
+shadowquic = ["listener-server","rill-proxy/shadowquic"]
+listener-server = [
+    "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:regex", "dep:serde_json",
+    "rill-proxy/sudoku", "rill-proxy/mieru", "rill-proxy/tuic",
+    "dep:rill-anytls", "dep:tokio-util", "dep:bytes", "dep:futures",
+    "dep:rill-proxy", "rill-proxy/naive", "rill-proxy/snell", "rill-proxy/vmess-server", "rill-proxy/trusttunnel-wire", "dep:h2", "dep:http",
+    "dep:boring", "dep:tokio-boring", "dep:subtle", "dep:hex",
+    "dep:rill-transport", "rill-transport/tls", "rill-transport/h2",
+]
+default = ["listener-server", "listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = []
 listener-socks5 = []
 listener-tproxy = []
@@ -39,6 +48,22 @@ listener-shadowsocks = [
 ]
 
 [dependencies]
+hyper = {version="1",features=["server","http1","http2"],optional=true}
+hyper-util = {version="0.1",features=["server-auto","tokio"],optional=true}
+http-body-util = {version="0.1",optional=true}
+regex = {workspace=true,optional=true}
+serde_json = {workspace=true,optional=true}
+rill-anytls = {workspace = true, optional = true}
+bytes = {workspace = true, optional = true}
+tokio-util = {workspace = true, optional = true, features = ["codec", "rt"]}
+rill-proxy = {workspace = true, optional = true}
+h2 = {version = "0.4", optional = true}
+http = {workspace = true, optional = true}
+boring = {workspace = true, optional = true}
+tokio-boring = {workspace = true, optional = true}
+subtle = {workspace = true, optional = true}
+hex = {workspace = true, optional = true}
+
 rill-common = { workspace = true }
 rill-trie = { workspace = true }
 rill-tunnel = { workspace = true }

@@ -209,6 +209,12 @@ pub struct Snell<S> {
 }
 
 impl<S> Snell<S> {
+    /// Server reads begin with a request, with no status byte to consume.
+    pub fn into_server(mut self) -> Self {
+        self.reply_consumed = true;
+        self
+    }
+
     pub fn from_v4(inner: V4Conn<S>) -> Self {
         Self {
             inner: SnellInner::V4(inner),

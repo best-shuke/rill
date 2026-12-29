@@ -36,6 +36,7 @@ use tracing::{debug, info, warn};
 /// update (e.g. `update_proxies` keeping the rules) is a refcount bump
 /// rather than a deep clone — `Box<dyn Rule>` is not `Clone`.
 pub struct RouteTable {
+    has_rematch: bool,
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub domain_index: Arc<DomainIndex>,
     pub compiled_rules: Arc<CompiledRuleSet>,
@@ -63,6 +64,7 @@ impl RouteTable {
             rules: Arc::new(rules),
             domain_index: Arc::new(domain_index),
             compiled_rules: Arc::new(compiled_rules),
+            has_rematch: proxies.values().any(|p| p.rematch().is_some()),
             proxies: Arc::new(proxies),
             dialer_registry,
         }
@@ -73,6 +75,7 @@ impl RouteTable {
             rules: Arc::new(Vec::new()),
             domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
+            has_rematch: false,
             proxies: Arc::new(HashMap::new()),
             dialer_registry: rill_proxy::dialer::ProxyRegistry::default(),
         }
@@ -536,7 +539,7 @@ impl TunnelInner {
                     route.rules.as_ref(),
                     &Self::target_probe(&route, match_metadata),
                 );
-                Some(self.materialize_rule_match(&route, result))
+                Some(self.finish_rules(&route, match_metadata, result).await)
             }
         }
     }
@@ -565,7 +568,9 @@ impl TunnelInner {
             .compiled_rules
             .match_rules_lazy(metadata, route.rules.as_ref(), &probe)
         {
-            LazyMatchOutcome::Matched(m) => Some(self.materialize_rule_match(&route, Some(m))),
+            LazyMatchOutcome::Matched(m) => {
+                Some(self.finish_rules(&route, metadata, Some(m)).await)
+            }
             LazyMatchOutcome::NoMatch => Some(self.materialize_rule_match(&route, None)),
             LazyMatchOutcome::NeedsEnrichment {
                 needs_ip,
@@ -629,8 +634,123 @@ impl TunnelInner {
                     route.rules.as_ref(),
                     &Self::target_probe(&route, match_metadata),
                 );
-                Some(self.materialize_rule_match(&route, result))
+                Some(self.finish_rules(&route, match_metadata, result).await)
             }
+        }
+    }
+
+    async fn finish_rules(
+        &self,
+        route: &Arc<RouteTable>,
+        meta: &Metadata,
+        result: Option<CompiledMatchResult<'_>>,
+    ) -> ResolvedTarget {
+        if route.has_rematch {
+            if let Some(action) = result
+                .as_ref()
+                .and_then(|m| Self::rematch_target(route, meta, m.adapter_name))
+            {
+                return Box::pin(self.rematch_loop(route, meta, action)).await;
+            }
+        }
+        self.materialize_rule_match(route, result)
+    }
+
+    fn rematch_target(route: &RouteTable, meta: &Metadata, name: &str) -> Option<Arc<dyn Proxy>> {
+        let mut proxy = Arc::clone(route.proxies.get(name)?);
+        for _ in 0..16 {
+            if proxy.rematch().is_some() {
+                return Some(proxy);
+            }
+            proxy = proxy.unwrap_proxy(meta, false)?;
+        }
+        None
+    }
+
+    // Only a selected rematch action reaches this path. Reuse parsed
+    // sub-rule blocks and preserve a single route snapshot across awaits.
+    async fn rematch_loop(
+        &self,
+        route: &Arc<RouteTable>,
+        original: &Metadata,
+        mut proxy: Arc<dyn Proxy>,
+    ) -> ResolvedTarget {
+        let mut meta = original.clone();
+        let mut block = Arc::clone(&route.rules);
+        let mut helper = rill_common::RuleMatchHelper;
+        let mut visited = std::collections::HashSet::new();
+        let mut resolved = false;
+        let mut looked_up = false;
+        'again: loop {
+            if !visited.insert(SmolStr::new(proxy.name())) {
+                break;
+            }
+            let Some(action) = proxy.rematch() else { break };
+            if let Some(name) = &action.name {
+                helper.rematch_name = name.into();
+            }
+            if let Some(target) = &action.sub_rule {
+                block = if target.is_empty() {
+                    Arc::clone(&route.rules)
+                } else if let Some(rules) = action.block.get() {
+                    Arc::clone(rules)
+                } else {
+                    break;
+                };
+            }
+            for (rule_index, rule) in block.iter().enumerate() {
+                if rule.never_matches() {
+                    continue;
+                }
+                if !resolved
+                    && rule.should_resolve_ip()
+                    && meta.dst_ip.is_none()
+                    && !meta.host.is_empty()
+                {
+                    resolved = true;
+                    meta.dst_ip = self.resolver().resolve_ip_real(&meta.host).await;
+                }
+                if !looked_up && rule.should_find_process() {
+                    looked_up = true;
+                    if let Some(enriched) =
+                        match_engine::maybe_enrich_with_process_async(&meta).await
+                    {
+                        meta = enriched;
+                    }
+                }
+                let probe = Self::target_probe(route, &meta);
+                let Some(adapter_name) = rule.match_and_resolve(&meta, &helper, &probe) else {
+                    continue;
+                };
+                if probe.check(adapter_name) != TargetCheck::Usable {
+                    continue;
+                }
+                if let Some(next) = Self::rematch_target(route, &meta, adapter_name) {
+                    proxy = next;
+                    continue 'again;
+                }
+                return self.materialize_rule_match(
+                    route,
+                    Some(CompiledMatchResult {
+                        adapter_name,
+                        adapter_index: None,
+                        rule_index,
+                        rule_payload: rule.payload(),
+                        rule_type: rule.rule_type(),
+                    }),
+                );
+            }
+            return self.materialize_rule_match(route, None);
+        }
+        warn!(
+            "cyclic or unbound rematch action '{}', rejecting",
+            proxy.name()
+        );
+        ResolvedTarget {
+            adapter: Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>,
+            rule_name: "REMATCH".into(),
+            rule_payload: SmolStr::default(),
+            route: Arc::clone(route),
         }
     }
 
@@ -1002,6 +1122,7 @@ impl Tunnel {
                 rules: Arc::new(rules),
                 domain_index: Arc::new(new_index),
                 compiled_rules: Arc::new(compiled_rules),
+                has_rematch: route.has_rematch,
                 proxies: Arc::clone(&route.proxies),
                 dialer_registry: route.dialer_registry.clone(),
             };
@@ -1055,6 +1176,7 @@ impl Tunnel {
                 rules: Arc::clone(&route.rules),
                 domain_index: Arc::clone(&route.domain_index),
                 compiled_rules: Arc::clone(&route.compiled_rules),
+                has_rematch: proxies.values().any(|p| p.rematch().is_some()),
                 proxies: Arc::new(proxies),
                 dialer_registry,
             };

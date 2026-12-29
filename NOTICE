@@ -27,3 +27,48 @@ Third-party components vendored in this repository:
 
 Dependencies fetched by Cargo at build time carry their own licenses; see
 Cargo.lock for the full list.
+
+crates/rill-proxy/src/sudoku/seed.rs uses the rngCooked constants from
+Go src/math/rand/rng.go, Copyright 2009 The Go Authors.
+
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+vendor/easytier contains EasyTier core and protocol sources from EasyTier
+contributors, revision 2abb1676b475, under GNU LGPL version 3. See
+vendor/easytier/LICENSE and vendor/easytier/README.md for provenance,
+local changes and instructions for rebuilding with a modified library.
+
+vendor/ts_runtime and vendor/ts_dataplane are derived from the matching
+0.8.1 crates, tailscale/tailscale-rs
+b6775217e8b2180dea9cc1c5dc55b117505de6ca. Copyright (c) 2026 Tailscale Inc
+& contributors. BSD 3-Clause terms are in vendor/ts_runtime/LICENSE.
+Local changes synchronize initial netstack address assignment, suppress
+duplicate relay maps and stop relay workers when the owning region or
+data channel closes. Shutdown handles closed actor mailboxes, packet queues
+and event buses. See also vendor/ts_dataplane/LICENSE.

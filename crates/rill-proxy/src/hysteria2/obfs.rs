@@ -47,19 +47,16 @@ impl Salamander {
         out
     }
 
-    pub(crate) fn decode(&self, payload: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn decode<'a>(&self, payload: &'a mut [u8]) -> Option<&'a mut [u8]> {
         if payload.len() <= SALAMANDER_SALT_LEN {
             return None;
         }
-        let (salt, ciphertext) = payload.split_at(SALAMANDER_SALT_LEN);
+        let (salt, ciphertext) = payload.split_at_mut(SALAMANDER_SALT_LEN);
         let key = self.key(salt);
-        Some(
-            ciphertext
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ key[i % key.len()])
-                .collect(),
-        )
+        for (i, byte) in ciphertext.iter_mut().enumerate() {
+            *byte ^= key[i % key.len()];
+        }
+        Some(ciphertext)
     }
 
     fn key(&self, salt: &[u8]) -> [u8; 32] {
@@ -275,9 +272,9 @@ mod tests {
     #[test]
     fn salamander_round_trip() {
         let obfs = Salamander::new(b"secret");
-        let encoded = obfs.encode(b"payload");
+        let mut encoded = obfs.encode(b"payload");
         assert_ne!(&encoded[SALAMANDER_SALT_LEN..], b"payload");
-        assert_eq!(obfs.decode(&encoded).unwrap(), b"payload");
+        assert_eq!(obfs.decode(&mut encoded).unwrap(), b"payload");
     }
 
     #[test]

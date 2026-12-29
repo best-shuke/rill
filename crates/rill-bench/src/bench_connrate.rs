@@ -20,6 +20,18 @@ pub struct ConnRateResult {
     /// Connections whose echo phase hit the deadline (a proxy that
     /// accepted the CONNECT but never answered).
     pub echo_timeouts: u64,
+    /// Failed dials, I/O errors and wrong echo bytes, excluding timeouts.
+    pub failures: u64,
+}
+
+async fn check_echo(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    stream.write_all(&[0x42]).await?;
+    if stream.read_u8().await? != 0x42 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 pub async fn bench_conn_rate(
@@ -45,48 +57,38 @@ pub async fn bench_conn_rate_across(
     concurrency: usize,
 ) -> anyhow::Result<ConnRateResult> {
     anyhow::ensure!(!targets.is_empty(), "conn-rate needs at least one target");
-    let counter = Arc::new(AtomicU64::new(0));
-    let echo_timeouts = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let deadline = start + Duration::from_secs(duration_secs);
 
     let mut handles = Vec::new();
     for worker in 0..concurrency {
         let echo = targets[worker % targets.len()];
-        let counter = Arc::clone(&counter);
-        let echo_timeouts = Arc::clone(&echo_timeouts);
         handles.push(tokio::spawn(async move {
+            let (mut completed, mut timeouts, mut failed) = (0u64, 0u64, 0u64);
             while Instant::now() < deadline {
                 let Ok(mut stream) = dial.connect(echo).await else {
-                    // Backoff on failure — a dead listener would otherwise
-                    // spin every worker hot for the rest of the window
-                    // (same pattern as bench_reload's spawn_load).
+                    failed += 1;
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 };
-                let timed_out = tokio::time::timeout(ECHO_TIMEOUT, async {
-                    if stream.write_all(&[0x42]).await.is_ok() {
-                        let mut buf = [0u8; 1];
-                        let _ = stream.read_exact(&mut buf).await;
-                    }
-                })
-                .await
-                .is_err();
-                drop(stream);
-                if timed_out {
-                    echo_timeouts.fetch_add(1, Ordering::Relaxed);
+                match tokio::time::timeout(ECHO_TIMEOUT, check_echo(&mut stream)).await {
+                    Ok(Ok(())) => completed += 1,
+                    Ok(Err(_)) => failed += 1,
+                    Err(_) => timeouts += 1,
                 }
-                counter.fetch_add(1, Ordering::Relaxed);
             }
+            (completed, timeouts, failed)
         }));
     }
 
+    let (mut total, mut timeouts, mut failures) = (0, 0, 0);
     for h in handles {
-        let _ = h.await;
+        let (completed, timed_out, failed) = h.await?;
+        total += completed;
+        timeouts += timed_out;
+        failures += failed;
     }
 
-    let total = counter.load(Ordering::Relaxed);
-    let timeouts = echo_timeouts.load(Ordering::Relaxed);
     // Measured elapsed, not the configured duration: workers may run past
     // the deadline by up to CONNECT_TIMEOUT + ECHO_TIMEOUT (~20 s) on
     // their last in-flight conn, so dividing by `duration_secs` would
@@ -95,6 +97,9 @@ pub async fn bench_conn_rate_across(
     let cps = total as f64 / actual_elapsed;
 
     eprintln!("  conn-rate: {total} connections in {actual_elapsed:.1}s = {cps:.0}/s");
+    if failures > 0 {
+        eprintln!("  failures: {failures} dial or echo errors");
+    }
     if timeouts > 0 {
         eprintln!("  echo-timeouts: {timeouts} connections never answered their echo");
     }
@@ -104,6 +109,7 @@ pub async fn bench_conn_rate_across(
         total_connections: total,
         connections_per_sec: cps,
         echo_timeouts: timeouts,
+        failures,
     })
 }
 
@@ -265,4 +271,19 @@ pub async fn bench_connrate_steady_state(
         median_rss_bytes,
         idle_rss_bytes: idle_rss,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn only_correct_echo_counts() {
+        for reply in [b"".as_slice(), b"x", b"B"] {
+            let (mut client, mut server) = tokio::io::duplex(4);
+            server.write_all(reply).await.unwrap();
+            server.shutdown().await.unwrap();
+            assert_eq!(check_echo(&mut client).await.is_ok(), reply == b"B");
+            assert_eq!(server.read_u8().await.unwrap(), 0x42);
+        }
+    }
 }

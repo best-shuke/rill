@@ -92,7 +92,18 @@ impl Encoder<Frame> for FrameCodec {
     type Error = io::Error;
 
     fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let data_len = item.data.len();
+        Self::encode_parts(item.cmd, item.stream_id, &item.data, dst)
+    }
+}
+
+impl FrameCodec {
+    pub(crate) fn encode_parts(
+        cmd: Command,
+        stream_id: u32,
+        data: &[u8],
+        dst: &mut BytesMut,
+    ) -> io::Result<()> {
+        let data_len = data.len();
         if data_len > u16::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -104,14 +115,12 @@ impl Encoder<Frame> for FrameCodec {
         dst.reserve(HEADER_OVERHEAD_SIZE + data_len);
 
         // Write header
-        dst.put_u8(item.cmd.into());
-        dst.put_u32(item.stream_id);
+        dst.put_u8(cmd.into());
+        dst.put_u32(stream_id);
         dst.put_u16(data_len as u16);
 
         // Write data
-        if !item.data.is_empty() {
-            dst.extend_from_slice(&item.data);
-        }
+        dst.extend_from_slice(data);
 
         Ok(())
     }

@@ -289,6 +289,58 @@ async fn tcp_large_transfer_half_close_reuse_and_stream_drop_isolation() {
 }
 
 #[tokio::test]
+async fn concurrent_h2_streams_replenish_credit_across_window_boundaries() {
+    let (client, mock) = setup(false, false);
+    let a = client.tcp("first.test:443").await.unwrap();
+    let b = client.tcp("second.test:443").await.unwrap();
+    // Cross both the per-stream and connection windows, with a final
+    // partial DATA frame. Distinct patterns catch interleaving and loss.
+    let transfer = |stream, seed: u8| async move {
+        let data: Vec<_> = (0..(2 * 1024 * 1024 + 37))
+            .map(|i| (i % 251) as u8 ^ seed)
+            .collect();
+        let (mut rx, mut tx) = tokio::io::split(stream);
+        let mut echo = Vec::new();
+        let write = async {
+            tx.write_all(&data).await.unwrap();
+            tx.shutdown().await.unwrap();
+        };
+        let (_, received) = tokio::join!(write, rx.read_to_end(&mut echo));
+        assert_eq!(received.unwrap(), data.len());
+        assert_eq!(echo, data);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(transfer(a, 0x55), transfer(b, 0xaa));
+    })
+    .await
+    .expect("multiplexed transfers stalled");
+    assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dedicated_udp_isolates_zero_tuple_replies_on_one_connection() {
+    let (client, mock) = setup(false, false);
+    let a = client.dedicated_udp().await.unwrap();
+    let b = client.dedicated_udp().await.unwrap();
+    assert_eq!(a.local_addr(), SocketAddr::from(([0; 4], 0)));
+    assert_eq!(b.local_addr(), a.local_addr());
+    let dest = "127.0.0.1:53".parse().unwrap();
+    a.send_to(b"one", dest).await.unwrap();
+    b.send_to(b"two", dest).await.unwrap();
+    for (conn, data) in [(b, b"two"), (a, b"one")] {
+        let mut buf = [0; 8];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), conn.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, dest);
+        assert_eq!(&buf[..n], data);
+        conn.close();
+    }
+    assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn udp_multiplex_ipv4_ipv6_empty_max_payload_and_duplicate_source() {
     let (client, mock) = setup(false, false);
     let a = client.udp().await.unwrap();

@@ -199,6 +199,8 @@ fn parse_rule_depth(
             )))
         }
         "IN-PORT" => InPortRule::new(payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>),
+        "REMATCH-NAME" => crate::rematch_name::RematchName::new(payload, adapter)
+            .map(|r| Box::new(r) as Box<dyn Rule>),
         "IN-NAME" => InNameRule::new(payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>),
         "IN-TYPE" => InTypeRule::new(payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>),
         "IN-USER" => InUserRule::new(payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>),

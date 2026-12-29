@@ -1,4 +1,4 @@
-//! Record-layer AEAD for Snell, VMess and VLESS encryption.
+//! Record-layer AEAD for Snell, Sudoku, VMess and VLESS encryption.
 //!
 //! Every relayed byte of those protocols passes through here, so the cipher
 //! is BoringSSL's (the library rill-transport already links), not a generic
@@ -26,7 +26,7 @@ pub(crate) struct Aead(AeadCtx);
 
 impl Aead {
     /// AES-128-GCM; `key` must be 16 bytes.
-    #[cfg(any(feature = "snell", feature = "vmess"))]
+    #[cfg(any(feature = "snell", feature = "vmess", feature = "sudoku"))]
     pub(crate) fn aes_128_gcm(key: &[u8]) -> Self {
         Self::new(&Algorithm::aes_128_gcm(), key)
     }
@@ -38,7 +38,7 @@ impl Aead {
     }
 
     /// ChaCha20-Poly1305; `key` must be 32 bytes.
-    #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
+    #[cfg(any(feature = "vmess", feature = "vless-encryption", feature = "sudoku"))]
     pub(crate) fn chacha20_poly1305(key: &[u8]) -> Self {
         Self::new(&Algorithm::chacha20_poly1305(), key)
     }
@@ -82,6 +82,12 @@ impl Aead {
     }
 
     /// Encrypt `buf` in place under `nonce` and `ad` and append the tag.
+    #[cfg(any(
+        test,
+        feature = "snell",
+        feature = "vmess",
+        feature = "vless-encryption"
+    ))]
     pub(crate) fn seal_append(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -96,6 +102,12 @@ impl Aead {
 
     /// Verify and strip the trailing tag of `buf`, decrypting the rest in
     /// place under `nonce` and `ad`.
+    #[cfg(any(
+        test,
+        feature = "snell",
+        feature = "vmess",
+        feature = "vless-encryption"
+    ))]
     pub(crate) fn open_trailing(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -148,7 +160,7 @@ mod tests {
         assert_eq!(buf, plain);
     }
 
-    #[cfg(any(feature = "snell", feature = "vmess"))]
+    #[cfg(any(feature = "snell", feature = "vmess", feature = "sudoku"))]
     #[test]
     fn aes_128_gcm_matches_gcm_spec() {
         // Test case 2: zero key and nonce, one zero block, no AAD.
@@ -197,7 +209,7 @@ mod tests {
     }
 
     /// RFC 8439 §2.8.2.
-    #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
+    #[cfg(any(feature = "vmess", feature = "vless-encryption", feature = "sudoku"))]
     #[test]
     fn chacha20_poly1305_matches_rfc8439() {
         let key: Vec<u8> = (0x80..0xa0).collect();
@@ -217,7 +229,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "snell", feature = "vmess"))]
+    #[cfg(any(feature = "snell", feature = "vmess", feature = "sudoku"))]
     #[test]
     fn open_rejects_tampering_and_short_input() {
         let aead = Aead::aes_128_gcm(&[7; 16]);

@@ -5,8 +5,7 @@
 //! The payload is one type or several joined by `/` (`SOCKS/HTTP`), as in
 //! mihomo. `SOCKS` covers SOCKS4 and SOCKS5; `HTTP` covers plain and
 //! CONNECT requests (a rill superset: mihomo's `HTTP` is the plain one).
-//! Types mihomo knows but rill has no inbound for (`SNELL`, `ANYTLS`, …)
-//! parse and never match. Anything else is a parse error, as upstream.
+//! Unknown tokens are parse errors.
 
 use rill_common::{ConnType, Metadata, Rule, RuleMatchHelper, RuleType};
 
@@ -56,16 +55,22 @@ fn token_mask(token: &str) -> Result<u32, String> {
         "TPROXY" => bit(C::TProxy),
         "TROJAN" => bit(C::Trojan),
         "TUN" => bit(C::Tun),
-        "TUNNEL" => bit(C::Tunnel),
+        "TUNNEL" => bit(C::Tunnel) | bit(C::PortForward),
+        "NAIVE" => bit(C::Naive),
         "TUIC" => bit(C::Tuic),
         "HYSTERIA2" => bit(C::Hysteria2),
         "INNER" => bit(C::Inner),
-        "SNELL" | "ANYTLS" | "MIERU" | "SUDOKU" | "TRUSTTUNNEL" | "SHADOWQUIC" => 0,
+        "ANYTLS" => bit(C::AnyTls),
+        "SNELL" => bit(C::Snell),
+        "TRUSTTUNNEL" => bit(C::TrustTunnel),
+        "MIERU" => bit(C::Mieru),
+        "SHADOWQUIC"=>bit(C::ShadowQuic),
+        "SUDOKU" => bit(C::Sudoku),
         "" => return Err("IN-TYPE: an inbound type cannot be empty".to_string()),
         other => {
             return Err(format!(
                 "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS, SOCKS4, SOCKS5, \
-                 SHADOWSOCKS, VMESS, VLESS, REDIR, TPROXY, TROJAN, TUN, TUNNEL, TUIC, HYSTERIA2 \
+                 SHADOWSOCKS, VMESS, VLESS, REDIR, TPROXY, TROJAN, TUN, TUNNEL, NAIVE, ANYTLS, SNELL, TRUSTTUNNEL, MIERU, SUDOKU, SHADOWQUIC, TUIC, HYSTERIA2 \
                  or INNER, alone or joined by '/'"
             ))
         }
@@ -168,10 +173,13 @@ mod tests {
     }
 
     #[test]
-    fn in_type_types_without_a_rill_inbound_parse_and_never_match() {
+    fn named_inbound_types_match_only_their_tokens() {
         let r = InTypeRule::new("anytls", "DIRECT").unwrap();
         assert!(!r.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
-        let r = InTypeRule::new("TUN/MIERU", "DIRECT").unwrap();
+        let r = InTypeRule::new("TUN/SUDOKU/MIERU/SHADOWQUIC", "DIRECT").unwrap();
+        for ty in [ConnType::Sudoku, ConnType::Mieru, ConnType::ShadowQuic] {
+            assert!(r.match_metadata(&meta_with_conn(ty), &helper()));
+        }
         assert!(r.match_metadata(&meta_with_conn(ConnType::Tun), &helper()));
     }
 }

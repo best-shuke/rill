@@ -623,6 +623,19 @@ impl Client {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel CONNECT timed out"))?
     }
 
+    /// mihomo v1.19.36 discards the source tuple and replies to
+    /// 0.0.0.0:0. Isolate such associations on separate CONNECT streams
+    /// so two callers targeting the same server cannot receive each
+    /// other's replies. The physical H2 connection stays pooled.
+    pub(super) async fn dedicated_udp(&self) -> io::Result<UdpAssociation> {
+        let stream = tokio::time::timeout(self.0.options.timeout, self.connect("_udp2"))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel UDP CONNECT timed out")
+            })??;
+        stream.into_dedicated_udp()
+    }
+
     pub async fn udp(&self) -> io::Result<UdpAssociation> {
         tokio::time::timeout(self.0.options.timeout, async {
             // The same single retry `connect` does, inlined because the

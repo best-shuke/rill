@@ -123,6 +123,9 @@ impl Default for ProxyHealth {
 
 #[async_trait]
 pub trait ProxyAdapter: Send + Sync {
+    fn rematch(&self) -> Option<&Rematch> {
+        None
+    }
     fn name(&self) -> &str;
     fn adapter_type(&self) -> AdapterType;
     fn addr(&self) -> &str;
@@ -471,4 +474,13 @@ mod tests {
         assert_eq!(back.time, entry.time);
         assert_eq!(back.delay, entry.delay);
     }
+}
+
+/// The parser binds a sub-rule block once, before publishing the route.
+/// None preserves the previous value and an empty target clears it.
+#[derive(Default)]
+pub struct Rematch {
+    pub name: Option<String>,
+    pub sub_rule: Option<String>,
+    pub block: std::sync::OnceLock<Arc<Vec<Box<dyn crate::Rule>>>>,
 }
